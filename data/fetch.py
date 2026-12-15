@@ -10,20 +10,25 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import pandas as pd
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backtests.ashare import exchange_prefix  # noqa: E402
 
 DATA = Path(os.environ.get("DESK_DATA", Path(__file__).resolve().parent))
 DAILY = DATA / "daily"
+COLS = ["date", "open", "high", "low", "close", "volume", "amount", "turnover", "hfq_factor"]
+_TLS = threading.local()
 
 
 def _ak():
@@ -31,6 +36,20 @@ def _ak():
     warnings.filterwarnings("ignore")
     import akshare as ak
     return ak
+
+
+def _worker():
+    if not hasattr(_TLS, "sess"):
+        import py_mini_racer
+        from akshare.stock.cons import hk_js_decode
+
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": "Mozilla/5.0"})
+        mr = py_mini_racer.MiniRacer()
+        mr.eval(hk_js_decode)
+        _TLS.sess = sess
+        _TLS.mr = mr
+    return _TLS.sess, _TLS.mr
 
 
 def retry(fn, tries=4, wait=3.0):
@@ -92,51 +111,128 @@ def universe(name: str, start: str) -> pd.DataFrame:
     raise SystemExit(f"unknown universe {name}")
 
 
-def fetch_one(code: str, start: str, end: str) -> dict:
-    ak = _ak()
+def merge_universe(uni: pd.DataFrame, universe_path: Path, name: str) -> pd.DataFrame:
+    if universe_path.exists():
+        prev = pd.read_csv(universe_path, dtype={"code": str})
+        prev["code"] = prev["code"].astype(str).str.zfill(6)
+        if name != "all":
+            prev = prev[prev["source"] == name]
+        uni = pd.concat([uni, prev[~prev["code"].isin(uni["code"])]], ignore_index=True)
+    return uni
+
+
+def _get_text(sess: requests.Session, url: str) -> str | None:
+    def _req():
+        r = sess.get(url, timeout=20)
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return r.text
+
+    return retry(_req)
+
+
+def fetch_one(code: str, start: str, end: str, skip_existing: bool = False, data_dir: Path | None = None) -> dict:
+    from akshare.stock.cons import zh_sina_a_stock_hfq_url, zh_sina_a_stock_hist_url
+
+    daily_dir = (Path(data_dir) / "daily") if data_dir is not None else DAILY
+    daily_dir.mkdir(parents=True, exist_ok=True)
+    path = daily_dir / f"{code}.csv"
+    if skip_existing and path.exists() and path.stat().st_size > 100:
+        return {"code": code, "status": "skipped"}
+
     sym = exchange_prefix(code) + code
-    path = DAILY / f"{code}.csv"
-    s = start.replace("-", "")
-    old = None
-    if path.exists():
-        old = pd.read_csv(path, dtype={"date": str})
-        if len(old):
-            s = (pd.Timestamp(old["date"].iloc[-1]) - pd.Timedelta(days=10)).strftime("%Y%m%d")
-    raw = retry(lambda: ak.stock_zh_a_hist_sina(symbol=sym, start_date=s, end_date=end.replace("-", ""), adjust=""))
-    if raw is None or len(raw) == 0:
-        return {"code": code, "rows": 0 if old is None else len(old), "status": "no new data"}
-    raw["date"] = pd.to_datetime(raw["date"]).dt.strftime("%Y-%m-%d")
+    sess, mr = _worker()
+    hist_txt = _get_text(sess, zh_sina_a_stock_hist_url.format(sym))
+    if not hist_txt or "=" not in hist_txt:
+        return {"code": code, "rows": 0, "status": "no data"}
+    payload = hist_txt.split("=", 1)[1].split(";", 1)[0].strip().strip('"')
+    if not payload or payload in ("null", "None"):
+        return {"code": code, "rows": 0, "status": "no data"}
+    dict_list = mr.call("d", payload)
+    if not dict_list:
+        return {"code": code, "rows": 0, "status": "no data"}
+
+    raw = pd.DataFrame(dict_list)
+    if raw.empty or "date" not in raw.columns:
+        return {"code": code, "rows": 0, "status": "no data"}
+    raw["date"] = pd.to_datetime(raw["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    raw = raw.dropna(subset=["date"])
+    raw = raw[(raw["date"] >= start) & (raw["date"] <= end)]
+    if raw.empty:
+        return {"code": code, "rows": 0, "status": "no data"}
+
+    for col in ("open", "high", "low", "close", "volume", "amount"):
+        raw[col] = pd.to_numeric(raw[col], errors="coerce")
+    raw = raw.dropna(subset=["open", "high", "low", "close", "volume"])
+    if raw.empty:
+        return {"code": code, "rows": 0, "status": "no data"}
+    for col in ("open", "high", "low", "close"):
+        raw[col] = raw[col].round(2)
+    raw["turnover"] = float("nan")
     raw = raw[["date", "open", "high", "low", "close", "volume", "amount", "turnover"]]
-    if old is not None and len(old):
-        raw = pd.concat([old[raw.columns], raw]).drop_duplicates("date", keep="last")
-    raw = raw.sort_values("date").reset_index(drop=True)
-    fac = retry(lambda: ak.stock_zh_a_hist_sina(symbol=sym, adjust="hfq-factor"))
-    fac["date"] = pd.to_datetime(fac["date"]).dt.strftime("%Y-%m-%d")
-    fac["hfq_factor"] = fac["hfq_factor"].astype(float)
-    fac = fac[fac["date"] > "1901-01-01"].sort_values("date")
-    m = pd.merge_asof(raw.assign(_d=pd.to_datetime(raw["date"])),
-                      fac.assign(_d=pd.to_datetime(fac["date"]))[["_d", "hfq_factor"]],
-                      on="_d", direction="backward").drop(columns="_d")
-    m["hfq_factor"] = m["hfq_factor"].fillna(1.0)
+    raw = raw.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
+
+    fac_txt = _get_text(sess, zh_sina_a_stock_hfq_url.format(sym))
+    fac_df = None
+    if fac_txt and "=" in fac_txt:
+        try:
+            parsed = ast.literal_eval(fac_txt.split("=", 1)[1].split("\n", 1)[0].strip())
+            rows_fac = parsed.get("data") if isinstance(parsed, dict) else None
+            if rows_fac:
+                fac_df = pd.DataFrame(rows_fac)
+                if {"d", "f"}.issubset(fac_df.columns):
+                    fac_df = fac_df.rename(columns={"d": "date", "f": "hfq_factor"})[["date", "hfq_factor"]]
+                else:
+                    fac_df = fac_df.iloc[:, :2]
+                    fac_df.columns = ["date", "hfq_factor"]
+                fac_df["date"] = pd.to_datetime(fac_df["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+                fac_df["hfq_factor"] = pd.to_numeric(fac_df["hfq_factor"], errors="coerce")
+                fac_df = fac_df.dropna(subset=["date", "hfq_factor"])
+                fac_df = fac_df[fac_df["date"] > "1901-01-01"].sort_values("date")
+        except (SyntaxError, ValueError, TypeError):
+            fac_df = None
+
+    if fac_df is not None and len(fac_df):
+        m = pd.merge_asof(
+            raw.assign(_d=pd.to_datetime(raw["date"])),
+            fac_df.assign(_d=pd.to_datetime(fac_df["date"]))[["_d", "hfq_factor"]],
+            on="_d",
+            direction="backward",
+        ).drop(columns="_d")
+        m["hfq_factor"] = m["hfq_factor"].fillna(1.0)
+    else:
+        m = raw.copy()
+        m["hfq_factor"] = 1.0
+
+    m = m[COLS]
     m.to_csv(path, index=False)
     return {"code": code, "rows": len(m), "first": m["date"].iloc[0], "last": m["date"].iloc[-1], "status": "ok"}
 
 
 def gap_report(codes, cal: pd.Series) -> dict:
     """停牌/缺口：在首末交易日之间，交易日历有而数据没有的天数。不补，只标记。"""
+    from bisect import bisect_left, bisect_right
+
     out = {}
-    cal = cal.sort_values().tolist()
+    cal_list = sorted(str(x) for x in cal)
     for c in codes:
         p = DAILY / f"{c}.csv"
         if not p.exists():
             continue
-        d = pd.read_csv(p, usecols=["date"], dtype={"date": str})["date"]
-        if d.empty:
+        with p.open("r", encoding="utf-8") as fh:
+            header = fh.readline()
+            if not header:
+                continue
+            d = [line.split(",", 1)[0] for line in fh if line.strip()]
+        if not d:
             continue
-        days = [x for x in cal if d.iloc[0] <= x <= d.iloc[-1]]
-        missing = len(set(days) - set(d))
-        dupes = int(d.duplicated().sum())
-        out[c] = {"rows": int(len(d)), "first": d.iloc[0], "last": d.iloc[-1], "missing_days": missing, "duplicates": dupes}
+        uniq = set(d)
+        lo = bisect_left(cal_list, d[0])
+        hi = bisect_right(cal_list, d[-1])
+        missing = len(set(cal_list[lo:hi]) - uniq)
+        dupes = len(d) - len(uniq)
+        out[c] = {"rows": len(d), "first": d[0], "last": d[-1], "missing_days": missing, "duplicates": dupes}
     return out
 
 
@@ -147,6 +243,7 @@ def main():
     ap.add_argument("--start", default="2015-01-01")
     ap.add_argument("--end", default=pd.Timestamp.now(tz="Asia/Shanghai").strftime("%Y-%m-%d"))
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--skip-existing", action="store_true")
     a = ap.parse_args()
     DAILY.mkdir(parents=True, exist_ok=True)
 
@@ -157,42 +254,75 @@ def main():
     else:
         uni = universe(a.universe, a.start)
         old = DATA / "universe.csv"
-        if old.exists():  # 保留曾经出现过的股票，避免剔除后消失（幸存者偏差）
-            prev = pd.read_csv(old, dtype={"code": str})
-            uni = pd.concat([uni, prev[~prev["code"].isin(uni["code"])]])
+        uni = merge_universe(uni, old, a.universe)
         uni.to_csv(old, index=False)
     codes = uni["code"].astype(str).str.zfill(6).tolist()
-    print(f"universe={a.universe} codes={len(codes)} {a.start}..{a.end}")
+    print(f"universe={a.universe} codes={len(codes)} {a.start}..{a.end} skip_existing={a.skip_existing}", flush=True)
 
     results, errors = [], []
+    consec_err = 0
+    aborted = False
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=a.workers) as ex:
-        futs = {ex.submit(fetch_one, c, a.start, a.end): c for c in codes}
+        futs = {ex.submit(fetch_one, c, a.start, a.end, a.skip_existing): c for c in codes}
         for i, f in enumerate(as_completed(futs), 1):
             try:
-                results.append(f.result())
+                res = f.result()
+                results.append(res)
+                if res.get("status") != "skipped":
+                    consec_err = 0
             except Exception as e:  # noqa: BLE001
                 errors.append({"code": futs[f], "error": repr(e)[:200]})
-            if i % 50 == 0:
-                print(f"  {i}/{len(codes)} done, {len(errors)} errors, {time.time()-t0:.0f}s")
+                consec_err += 1
+                if consec_err >= 25:
+                    aborted = True
+                    for pf in futs:
+                        pf.cancel()
+                    break
+            if i % 200 == 0 or i == len(codes):
+                el = max(time.time() - t0, 1e-6)
+                rate = i / el
+                eta = (len(codes) - i) / rate if rate > 0 else 0.0
+                n_ok = sum(1 for r in results if r.get("status") == "ok")
+                n_skip = sum(1 for r in results if r.get("status") == "skipped")
+                n_nodata = sum(1 for r in results if r.get("status") == "no data")
+                print(
+                    f"  {i}/{len(codes)} | ok={n_ok} skipped={n_skip} no_data={n_nodata} err={len(errors)} | "
+                    f"{rate:.1f}/s | ETA {eta:.0f}s",
+                    flush=True,
+                )
 
     gaps = gap_report(codes, cal["trade_date"])
     total_missing = sum(v["missing_days"] for v in gaps.values())
+    n_ok = sum(1 for r in results if r.get("status") == "ok")
+    n_skip = sum(1 for r in results if r.get("status") == "skipped")
+    n_nodata = sum(1 for r in results if r.get("status") == "no data")
     manifest = {
         "fetched_at": pd.Timestamp.now(tz="Asia/Shanghai").isoformat(),
         "universe": a.universe,
         "survivorship_note": ("index constituents are CURRENT members; stocks removed from the index are missing "
                               "unless seen in a previous run -> results biased upward") if a.universe != "all"
                              else "all listed + delisted (since start) SH/SZ stocks",
-        "codes": len(codes), "ok": len([r for r in results if r.get("status") == "ok"]),
-        "errors": errors, "missing_days_total": total_missing,
+        "codes": len(codes),
+        "total_csvs": len(gaps),
+        "ok": n_ok,
+        "skipped": n_skip,
+        "no_data": n_nodata,
+        "errors": errors,
+        "missing_days_total": total_missing,
         "stocks_with_gaps": len([v for v in gaps.values() if v["missing_days"] > 0]),
         "duplicates_total": sum(v["duplicates"] for v in gaps.values()),
         "per_stock": gaps,
     }
     (DATA / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1))
-    print(f"{manifest['ok']}/{len(codes)} ok | errors: {len(errors)} | suspended/missing days: {total_missing} "
-          f"across {manifest['stocks_with_gaps']} stocks | duplicates: {manifest['duplicates_total']} | {time.time()-t0:.0f}s")
+    print(
+        f"total_csvs={len(gaps)}/{len(codes)} (ok={n_ok}, skipped={n_skip}, no_data={n_nodata}) | "
+        f"errors: {len(errors)} | suspended/missing days: {total_missing} across {manifest['stocks_with_gaps']} stocks | "
+        f"duplicates: {manifest['duplicates_total']} | {time.time()-t0:.0f}s",
+        flush=True,
+    )
+    if aborted:
+        raise SystemExit(f"aborted: {consec_err} consecutive errors (possible Sina rate limit/block)")
 
 
 if __name__ == "__main__":

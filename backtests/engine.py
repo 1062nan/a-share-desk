@@ -42,6 +42,7 @@ def load_panel(codes=None, start="2015-01-01", end=None, data_dir: Path | None =
     panel = {}
     for col in ("open", "high", "low", "close", "volume", "amount", "turnover", "hfq_factor"):
         panel[col] = pd.DataFrame({c: x[col] for c, x in frames.items()}).reindex(dates)
+    del frames
     hb = panel["close"].notna() & (panel["volume"].fillna(0) > 0)
     panel["has_bar"] = hb
     cf = panel["close"].ffill()

@@ -357,3 +357,58 @@ def test_rebalance_mask_iso_year_boundary():
     assert list(m.values) == [True, False, False, False, True]
 
 
+def test_fetch_one_schema_empty_factor_and_universe_merge(tmp_path, monkeypatch):
+    from data import fetch as dfetch
+
+    class FakeResp:
+        def __init__(self, status_code, text):
+            self.status_code = status_code
+            self.text = text
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"http {self.status_code}")
+
+    class FakeSess:
+        def get(self, url, timeout=20):
+            if "hfq" in url:
+                if "600519" in url:
+                    return FakeResp(200, 'var sh600519hfq={"total":2,"data":[{"d":"2024-01-02", "f":"8.25"},{"d":"1900-01-01", "f":"1.0"}]}\n')
+                return FakeResp(200, "var f={data:[]}\n")  # 空复权因子 -> 回落为 1.0
+            return FakeResp(200, 'var S="dummy_encoded";')
+
+    class FakeMR:
+        def call(self, fn, payload):
+            return [
+                {"date": "2024-01-02T00:00:00.000Z", "open": 10.123, "high": 10.5, "low": 9.9, "close": 10.2, "volume": 1000, "amount": 10200},
+                {"date": "2014-12-31T00:00:00.000Z", "open": 9.0, "high": 9.0, "low": 9.0, "close": 9.0, "volume": 100, "amount": 900},
+            ]
+
+    monkeypatch.setattr(dfetch, "_worker", lambda: (FakeSess(), FakeMR()))
+    res = dfetch.fetch_one("600005", "2015-01-01", "2026-12-15", skip_existing=False, data_dir=tmp_path)
+    assert res["status"] == "ok" and res["rows"] == 1
+    out = pd.read_csv(tmp_path / "daily" / "600005.csv")
+    assert list(out.columns) == dfetch.COLS
+    assert out["date"].iloc[0] == "2024-01-02"
+    assert out["open"].iloc[0] == pytest.approx(10.12)
+    assert out["hfq_factor"].iloc[0] == pytest.approx(1.0)
+    assert dfetch.fetch_one("600005", "2015-01-01", "2026-12-15", skip_existing=True, data_dir=tmp_path)["status"] == "skipped"
+
+    res2 = dfetch.fetch_one("600519", "2015-01-01", "2026-12-15", skip_existing=False, data_dir=tmp_path)
+    assert res2["status"] == "ok"
+    out2 = pd.read_csv(tmp_path / "daily" / "600519.csv")
+    assert out2["hfq_factor"].iloc[0] == pytest.approx(8.25)
+
+    # universe 合并隔离：hs300 不应吞并 previous universe 里的 listed/delisted
+    u_path = tmp_path / "universe.csv"
+    pd.DataFrame([
+        {"code": "600519", "name": "茅台", "source": "listed"},
+        {"code": "600005", "name": "武钢", "source": "delisted"},
+        {"code": "000002", "name": "万科", "source": "hs300"},
+    ]).to_csv(u_path, index=False)
+    cur_hs300 = pd.DataFrame([{"code": "600519", "name": "茅台", "source": "hs300"}])
+    merged = dfetch.merge_universe(cur_hs300, u_path, "hs300")
+    assert set(merged["code"]) == {"600519", "000002"}
+
+
+
