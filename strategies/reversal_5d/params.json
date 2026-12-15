@@ -1,0 +1,9 @@
+{
+ "fixed": {},
+ "tuned": {
+  "lookback": 20,
+  "n": 10
+ },
+ "n_tried": 6,
+ "tuned_on": "< 2023-05-15"
+}

@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.pytest_cache/
+data/daily/
+data/*.csv
+data/manifest.json
+paper/state/
+.env
+*.key
+reports/dashboard.html
+reports/desk.json
+reports/tonight.json
+reports/brief_*.md
+backtests/results/
+

@@ -1,0 +1,8 @@
+{
+  "paper_strategy": "low_vol",
+  "plumbing_test": true,
+  "_note": "paper_strategy 由人决定。plumbing_test=true 表示该策略尚未通过核查员，仅用于检验纸面流程。设为 null 则不生成提议。",
+  "init_cash": 1000000,
+  "ladder_rung": 1,
+  "watch_deployed": false
+}

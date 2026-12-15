@@ -1,0 +1,359 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from backtests import ashare, engine
+from risk import engine as risk
+
+
+# ---------------- 风控墙 ----------------
+def acct(**kw):
+    base = dict(equity=100_000, cash=100_000, peak_equity=100_000)
+    base.update(kw)
+    return risk.Account(**base)
+
+
+def test_risk_sizes_by_stop_and_rounds_to_lot():
+    qty, why = risk.check(risk.Proposal("000001", "buy", 11.0, 10.6, 11.7, "平安银行"), acct(), "2026-12-15")
+    # 0.5% * 100000 / 0.4 = 1250 -> 单票上限 20% = 1818 -> 取 1250 -> 一手取整 1200
+    assert why == "APPROVED" and qty == 1200
+
+
+def test_risk_rejects_low_reward():
+    qty, why = risk.check(risk.Proposal("000001", "buy", 11.0, 10.6, 11.3), acct(), "2026-12-15")
+    assert qty == 0 and "reward" in why
+
+
+def test_risk_no_short_and_t_plus_1():
+    a = acct(positions={"600000": {"qty": 1000, "buy_date": "2026-12-15"}})
+    assert risk.check(risk.Proposal("601318", "sell", 50, 52, 45), a, "2026-12-15")[0] == 0
+    q, why = risk.check(risk.Proposal("600000", "sell", 8, 9, 7), a, "2026-12-15")
+    assert q == 0 and "T+1" in why
+    q, why = risk.check(risk.Proposal("600000", "sell", 8, 9, 7), a, "2026-12-16")
+    assert q == 1000
+
+
+def test_risk_blocks_st_star_limitup_daily_loss_halt():
+    assert "ST" in risk.check(risk.Proposal("600001", "buy", 5, 4.8, 5.5, "*ST示例"), acct(), "d")[1]
+    assert "STAR" in risk.check(risk.Proposal("688981", "buy", 90, 85, 100), acct(), "d")[1]
+    assert "limit-up" in risk.check(risk.Proposal("600000", "buy", 11.0, 10.5, 12.0), acct(), "d", prev_close=10.0)[1]
+    assert "daily loss" in risk.check(risk.Proposal("600000", "buy", 10, 9.5, 11), acct(pnl_today=-2000), "d")[1]
+    assert "halted" in risk.check(risk.Proposal("600000", "buy", 10, 9.5, 11), acct(halted=True), "d")[1]
+
+
+def test_risk_below_one_lot_rejected():
+    q, why = risk.check(risk.Proposal("600519", "buy", 1500, 1400, 1700), acct(equity=10_000, cash=10_000, peak_equity=10_000), "d")
+    assert q == 0 and "lot" in why
+
+
+def test_risk_max_positions():
+    pos = {f"60000{i}": {"qty": 100, "buy_date": "x"} for i in range(risk.MAX_POSITIONS)}
+    assert "too many" in risk.check(risk.Proposal("000001", "buy", 11, 10.6, 11.7), acct(positions=pos), "d")[1]
+
+
+# ---------------- A股规则 ----------------
+def test_fees_min_commission_and_stamp_duty_dates():
+    assert ashare.fees("buy", 10_000, "2024-01-02") == pytest.approx(5 + 0.1)          # 佣金最低 5 元 + 过户费
+    assert ashare.fees("sell", 10_000, "2024-01-02") == pytest.approx(5 + 0.1 + 5)     # + 印花税 0.05%
+    assert ashare.fees("sell", 10_000, "2023-01-03") == pytest.approx(5 + 0.1 + 10)    # 减半前 0.1%
+    assert ashare.fees("sell", 10_000, "2020-01-03") == pytest.approx(5 + 0.2 + 10)    # 过户费 0.002%
+
+
+def test_limits_by_board_and_date():
+    assert ashare.limit_pct("600000", "2024-01-02") == 0.10
+    assert ashare.limit_pct("300750", "2020-08-21") == 0.10
+    assert ashare.limit_pct("300750", "2020-08-24") == 0.20
+    assert ashare.limit_pct("688981", "2024-01-02") == 0.20
+    assert ashare.limit_prices("600000", "2024", 10.0) == (11.0, 9.0)
+
+
+def test_open_fill_feasibility():
+    assert not ashare.can_buy_at_open("600000", "2024", 10.0, 11.0, 11.0, 10.8)   # 涨停开盘
+    assert ashare.can_buy_at_open("600000", "2024", 10.0, 10.5, 11.0, 10.2)
+    assert not ashare.can_sell_at_open("600000", "2024", 10.0, 9.0, 9.2, 9.0)     # 跌停开盘
+    assert not ashare.can_buy_at_open("600001", "2024", 10.0, 10.5, 10.5, 10.5)   # 一字板（ST 5%）
+
+
+def test_lot_round():
+    assert ashare.lot_round("600000", 1299) == 1200
+    assert ashare.lot_round("688981", 199) == 0 and ashare.lot_round("688981", 257) == 257
+
+
+# ---------------- 回测引擎（合成数据）----------------
+def synth_panel(n=10, codes=("600000",), opens=None):
+    dates = pd.Index([f"2024-01-{i+2:02d}" for i in range(n)], name="date")
+    o = pd.DataFrame({c: (opens if opens is not None else np.full(n, 10.0)) for c in codes}, index=dates)
+    p = {"open": o, "high": o * 1.02, "low": o * 0.98, "close": o.copy(), "volume": o * 0 + 1e6,
+         "amount": o * 0 + 1e9, "turnover": o * 0, "hfq_factor": o * 0 + 1.0}
+    p["has_bar"] = p["close"].notna()
+    p["close_ff"] = p["close"].ffill(); p["factor_ff"] = p["hfq_factor"].ffill()
+    p["preclose"] = p["close_ff"].shift(1)
+    p["adj_close"] = p["close_ff"]; p["adj_close_raw"] = p["close"]; p["eligible"] = p["has_bar"]
+    p["_last_bar_pos"] = {c: n - 1 for c in codes}
+    p["bench"] = pd.Series(1000.0, index=dates)
+    return p
+
+
+def test_engine_fills_next_open_with_costs():
+    p = synth_panel()
+    w = pd.DataFrame(0.0, index=p["close"].index, columns=["600000"])
+    w.iloc[0] = 0.5
+    res = engine.run(p, w, init_cash=100_000)
+    f = res.fills.iloc[0]
+    assert f["date"] == "2024-01-03"                       # 信号 T 日，T+1 成交
+    assert f["price"] == pytest.approx(10.0 * 1.001)       # 滑点
+    assert f["qty"] % 100 == 0 and f["fee"] >= 5           # 一手 & 最低佣金
+    assert res.equity.iloc[-1] < 100_000                   # 价格不动，只有成本 -> 亏钱
+
+
+def test_engine_blocks_limit_up_buy():
+    opens = np.array([10.0, 11.0, 11.0, 11.0, 11.0])       # 第二天起涨停开盘
+    p = synth_panel(n=5, opens=opens)
+    p["close"].iloc[1:] = 11.0
+    p["close_ff"] = p["close"]; p["preclose"] = p["close"].shift(1)
+    p["preclose"].iloc[1] = 10.0
+    p["preclose"].iloc[2:] = 10.0                           # 连续"涨停开盘"
+    w = pd.DataFrame(1.0, index=p["close"].index, columns=["600000"])
+    res = engine.run(p, w, init_cash=100_000)
+    assert len(res.fills) == 0
+
+
+def test_engine_t_plus_1_no_same_day_roundtrip():
+    p = synth_panel(n=6)
+    w = pd.DataFrame(0.0, index=p["close"].index, columns=["600000"])
+    w.iloc[0] = 0.5; w.iloc[1] = 0.0
+    res = engine.run(p, w, init_cash=100_000)
+    buys = res.fills[res.fills.side == "buy"]; sells = res.fills[res.fills.side == "sell"]
+    assert sells.iloc[0]["date"] > buys.iloc[0]["date"]
+
+
+def test_engine_suspension_blocks_trade():
+    p = synth_panel(n=6)
+    p["has_bar"].iloc[1] = False
+    w = pd.DataFrame(0.0, index=p["close"].index, columns=["600000"])
+    w.iloc[0:] = 0.5
+    res = engine.run(p, w, init_cash=100_000)
+    assert res.fills.iloc[0]["date"] == "2024-01-04"       # 停牌日跳过，次日补单
+
+
+def test_truncate_keeps_only_past():
+    p = synth_panel(n=8)
+    t = engine.truncate(p, "2024-01-05")
+    assert t["close"].index[-1] == "2024-01-05" and len(t["bench"]) == 4
+
+
+def test_risk_edge_cases_and_star_boundary(monkeypatch):
+    # 止损 <= 0 或 权益 <= 0 被拒
+    assert "wrong side" in risk.check(risk.Proposal("000001", "buy", 10.0, 0.0, 12.0), acct(), "d")[1]
+    assert "wrong side" in risk.check(risk.Proposal("000001", "buy", 10.0, -1.0, 12.0), acct(), "d")[1]
+    assert "non-positive equity" in risk.check(risk.Proposal("000001", "buy", 10.0, 9.5, 12.0), acct(equity=0, cash=0), "d")[1]
+    # 回撤熔断 (equity <= 0.9 * peak)
+    assert "drawdown halt" in risk.check(risk.Proposal("000001", "buy", 10.0, 9.5, 12.0), acct(equity=90_000, cash=90_000, peak_equity=100_000), "d")[1]
+    # 单票上限 20% 截断 (100000 * 20% / 10 = 2000; 若止损很近 9.99, 风险仓位=50000 股 -> 被单票上限封顶为 2000 股)
+    q, why = risk.check(risk.Proposal("000001", "buy", 10.0, 9.99, 10.10), acct(), "d")
+    assert why == "APPROVED" and q == 2000
+    # 总敞口上限截断 (已占用 95000, 仅剩 5000 room -> 500 股)
+    q, why = risk.check(risk.Proposal("000001", "buy", 10.0, 9.5, 11.0), acct(exposure=95_000, cash=10_000), "d")
+    assert why == "APPROVED" and q == 500
+    assert "exposure" in risk.check(risk.Proposal("000001", "buy", 10.0, 9.5, 11.0), acct(exposure=100_000, cash=10_000), "d")[1]
+    # 北交所默认禁止 & 已持仓禁止
+    assert "Beijing" in risk.check(risk.Proposal("830799", "buy", 10.0, 9.5, 11.0), acct(), "d")[1]
+    assert "Beijing" in risk.check(risk.Proposal("920001", "buy", 10.0, 9.5, 11.0), acct(), "d")[1]
+    assert "already holding" in risk.check(risk.Proposal("000001", "buy", 10.0, 9.5, 11.0), acct(positions={"000001": {"qty": 100, "buy_date": "x"}}), "d")[1]
+    # 科创板 200 股门槛边界（开启 ALLOW_STAR 时）
+    monkeypatch.setattr(risk, "ALLOW_STAR", True)
+    # 0.5% * 100000 / 2.5 = 200 股 -> 正好 200 股通过
+    q, why = risk.check(risk.Proposal("688981", "buy", 50.0, 47.5, 55.0), acct(), "d")
+    assert why == "APPROVED" and q == 200
+    # 0.5% * 100000 / 2.6 = 192.3 -> 低于 200 股被拒
+    q, why = risk.check(risk.Proposal("688981", "buy", 50.0, 47.4, 55.0), acct(), "d")
+    assert q == 0 and "lot" in why
+
+
+def test_risk_engine_static_no_ai_or_network_imports():
+    import ast
+    from pathlib import Path
+
+    src = Path(risk.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    forbidden = {"google", "genai", "openai", "anthropic", "requests", "urllib", "http", "httpx", "aiohttp", "socket"}
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.update(alias.name.split("."))
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.update(node.module.split("."))
+    assert not (imported & forbidden), f"risk/engine.py contains forbidden imports: {imported & forbidden}"
+
+
+# ---------------- 纸面账户 ----------------
+def _write_csv(data_dir, code, rows):
+    d = data_dir / "daily"
+    d.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(d / f"{code}.csv", index=False)
+
+
+def test_paper_execution_t_plus_1_limits_ex_rights_and_star(tmp_path):
+    from desk import paper
+
+    # 主板 600000：Day1 正常买；Day2 涨停开盘不可买；Day3 跌停开盘不可卖；Day4 正常卖 & 除权 1->1.5
+    _write_csv(tmp_path, "600000", [
+        {"date": "2024-01-02", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "volume": 1e6, "amount": 1e8, "turnover": 0.01, "hfq_factor": 1.0},
+        {"date": "2024-01-03", "open": 11.0, "high": 11.0, "low": 10.9, "close": 11.0, "volume": 1e6, "amount": 1e8, "turnover": 0.01, "hfq_factor": 1.0},
+        {"date": "2024-01-04", "open": 9.9,  "high": 10.0, "low": 9.9,  "close": 9.9,  "volume": 1e6, "amount": 1e8, "turnover": 0.01, "hfq_factor": 1.0},
+        {"date": "2024-01-05", "open": 7.0,  "high": 7.2,  "low": 6.9,  "close": 7.1,  "volume": 1e6, "amount": 1e8, "turnover": 0.01, "hfq_factor": 1.5},
+    ])
+    # 科创板 688981：测试资金略紧时逐股减仓（从 220 减到 201 仍成交，而非直接减 200 到 20）
+    _write_csv(tmp_path, "688981", [
+        {"date": "2024-01-02", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "volume": 1e6, "amount": 1e8, "turnover": 0.01, "hfq_factor": 1.0},
+    ])
+
+    a = {"init_cash": 100_000.0, "cash": 100_000.0, "positions": {}, "peak_equity": 100_000.0, "equity": 100_000.0}
+    # 1) 买入成交
+    f1 = paper.execute_pending(a, [{"code": "600000", "name": "浦发", "side": "buy", "qty": 1000, "stop": 9.0, "target": 12.0}], "2024-01-02", tmp_path)
+    assert f1[0]["qty"] == 1000 and "filled" in f1[0]["note"]
+    assert a["positions"]["600000"]["buy_date"] == "2024-01-02"
+
+    # 2) 当日 T+1 卖出被拦截
+    f_t1 = paper.execute_pending(a, [{"code": "600000", "name": "浦发", "side": "sell", "qty": 1000}], "2024-01-02", tmp_path)
+    assert f_t1[0]["qty"] == 0 and "T+1" in f_t1[0]["note"]
+
+    # 3) 涨停开盘买单拦截
+    _write_csv(tmp_path, "600001", [
+        {"date": "2024-01-02", "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0, "volume": 1e6, "amount": 1e8, "turnover": 0.01, "hfq_factor": 1.0},
+        {"date": "2024-01-03", "open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0, "volume": 1e6, "amount": 1e8, "turnover": 0.01, "hfq_factor": 1.0},
+    ])
+    f_lu = paper.execute_pending(a, [{"code": "600001", "side": "buy", "qty": 100, "stop": 9.0, "target": 12.0}], "2024-01-03", tmp_path)
+    assert f_lu[0]["qty"] == 0 and "limit-up" in f_lu[0]["note"]
+
+    # 4) 跌停开盘卖单拦截
+    f_ld = paper.execute_pending(a, [{"code": "600000", "side": "sell", "qty": 1000}], "2024-01-04", tmp_path)
+    assert f_ld[0]["qty"] == 0 and "limit-down" in f_ld[0]["note"]
+
+    # 5) 除权调整 (factor 1.0 -> 1.5, qty 1000 -> 1500, stop 9.0 -> 6.0, target 12.0 -> 8.0)
+    mv = paper.mark(a, "2024-01-05", tmp_path)
+    assert a["positions"]["600000"]["qty"] == pytest.approx(1500.0)
+    assert a["positions"]["600000"]["stop"] == pytest.approx(6.0)
+    assert a["positions"]["600000"]["target"] == pytest.approx(8.0)
+    assert mv == pytest.approx(1500.0 * 7.1)
+
+    # 6) 次日正常卖出平仓，含印花税与过户费并记账盈亏
+    cash_before = a["cash"]
+    f_sell = paper.execute_pending(a, [{"code": "600000", "side": "sell", "qty": 1500, "why": "target"}], "2024-01-05", tmp_path)
+    assert f_sell[0]["qty"] == pytest.approx(1500.0) and f_sell[0]["fee"] > 5 and a["cash"] > cash_before
+    assert "600000" not in a["positions"]
+
+    # 7) 科创板资金略紧时逐步减仓：目标 250 股，现金仅够买 ~205 股（含滑点与最低5元佣金）
+    a_star = {"init_cash": 2065.0, "cash": 2065.0, "positions": {}, "peak_equity": 2065.0, "equity": 2065.0}
+    f_star = paper.execute_pending(a_star, [{"code": "688981", "side": "buy", "qty": 250, "stop": 9.0, "target": 12.0}], "2024-01-02", tmp_path)
+    assert 200 <= f_star[0]["qty"] <= 206 and "filled" in f_star[0]["note"]
+
+
+# ---------------- 未来函数检查与看板 ----------------
+def test_lookahead_check_catches_peeking():
+    from types import SimpleNamespace
+    from backtests import run as runner
+
+    p = synth_panel(n=10, codes=("600000", "000001"))
+    p["adj_close"].iloc[5] = 20.0
+    causal = SimpleNamespace(signals=lambda pnl, prm: (pnl["adj_close"] > 0).astype(float) * 0.5)
+    peeking = SimpleNamespace(signals=lambda pnl, prm: (pnl["adj_close"].shift(-1).fillna(0) > 15).astype(float) * 0.5)
+    assert runner.lookahead_check(causal, {}, p, "2024-01-06")["ok"] is True
+    assert runner.lookahead_check(peeking, {}, p, "2024-01-06")["ok"] is False
+
+
+def test_dashboard_render_empty_brief_and_xss():
+    from desk import dashboard
+
+    empty_html = dashboard.render({})
+    assert "A股 AI 研究交易台" in empty_html
+
+    xss = "<script>alert(1)</script>"
+    html_out = dashboard.render({"brief": f"今日晨报 {xss}", "halt": {"halted": True, "reasons": [xss]}})
+    assert "盘前晨报" in html_out
+    assert xss not in html_out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
+
+
+# ---------------- Verifier 发现的回归测试 ----------------
+def test_engine_deterministic_across_hash_seeds():
+    import json
+    import os
+    import subprocess
+    import sys
+
+    script = """
+import json, numpy as np, pandas as pd
+from backtests import engine
+codes = [f"6000{i:02d}" for i in range(10)]
+dates = pd.Index([f"2024-01-{i+2:02d}" for i in range(6)], name="date")
+o = pd.DataFrame(10.0, index=dates, columns=codes)
+p = {"open": o, "high": o * 1.02, "low": o * 0.98, "close": o.copy(), "volume": o * 0 + 1e6,
+     "amount": o * 0 + 1e9, "turnover": o * 0, "hfq_factor": o * 0 + 1.0}
+p["has_bar"] = p["close"].notna()
+p["close_ff"] = p["close"].ffill(); p["factor_ff"] = p["hfq_factor"].ffill()
+p["preclose"] = p["close_ff"].shift(1)
+p["adj_close"] = p["close_ff"]; p["adj_close_raw"] = p["close"]; p["eligible"] = p["has_bar"]
+p["_last_bar_pos"] = {c: 5 for c in codes}
+p["bench"] = pd.Series(1000.0, index=dates)
+w = pd.DataFrame(0.25, index=dates, columns=codes)  # 等权且总权重 > 1.0，触发归一化与现金约束
+res = engine.run(p, w, init_cash=50_000)
+print(json.dumps({"eq": float(res.equity.iloc[-1]), "fills": res.fills.to_dict("records")}))
+"""
+    outs = []
+    for seed in ("1", "999"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, env=env)
+        outs.append(json.loads(r.stdout))
+    assert outs[0] == outs[1]
+
+
+def test_engine_ex_rights_no_spurious_sell():
+    dates = pd.Index([f"2024-01-0{i+2}" for i in range(5)], name="date")
+    # Day 0-1: 价格 10.0, factor 1.0; Day 2 起 1 拆 2 除权: 价格 5.0, factor 2.0
+    px = np.array([10.0, 10.0, 5.0, 5.0, 5.0])
+    fac = np.array([1.0, 1.0, 2.0, 2.0, 2.0])
+    o = pd.DataFrame({"600000": px}, index=dates)
+    f = pd.DataFrame({"600000": fac}, index=dates)
+    p = {"open": o, "high": o * 1.02, "low": o * 0.98, "close": o.copy(), "volume": o * 0 + 1e6,
+         "amount": o * 0 + 1e9, "turnover": o * 0, "hfq_factor": f}
+    p["has_bar"] = p["close"].notna()
+    p["close_ff"] = p["close"].ffill(); p["factor_ff"] = p["hfq_factor"].ffill()
+    p["preclose"] = p["close_ff"].shift(1) * p["factor_ff"].shift(1) / p["factor_ff"]
+    p["adj_close"] = p["close_ff"] * p["factor_ff"]
+    p["adj_close_raw"] = p["close"] * p["hfq_factor"]
+    p["eligible"] = p["has_bar"]
+    p["_last_bar_pos"] = {"600000": 4}
+    p["bench"] = pd.Series(1000.0, index=dates)
+
+    w = pd.DataFrame(0.5, index=dates, columns=["600000"])
+    res = engine.run(p, w, init_cash=100_000)
+    # 仅在 Day 1 买入一次；除权日(Day 2)不应因 cur_w 虚高触发虚假部分卖出
+    assert len(res.fills) == 1 and res.fills.iloc[0]["side"] == "buy"
+
+
+def test_paper_execute_pending_adjusts_ex_rights_before_sell(tmp_path):
+    from desk import paper
+
+    _write_csv(tmp_path, "600000", [
+        {"date": "2024-01-02", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "volume": 1e6, "amount": 1e8, "turnover": 0.01, "hfq_factor": 1.0},
+        {"date": "2024-01-03", "open": 7.0,  "high": 7.2,  "low": 6.8, "close": 7.0,  "volume": 1e6, "amount": 1e8, "turnover": 0.01, "hfq_factor": 1.5},
+    ])
+    a = {"init_cash": 100_000.0, "cash": 100_000.0, "positions": {}, "peak_equity": 100_000.0, "equity": 100_000.0}
+    paper.execute_pending(a, [{"code": "600000", "side": "buy", "qty": 1000, "stop": 9.0, "target": 12.0}], "2024-01-02", tmp_path)
+    # 不预先调用 mark()，直接在除权日 execute_pending 卖出 -> 必须卖出除权后的 1500 股而非 1000 股
+    fills = paper.execute_pending(a, [{"code": "600000", "side": "sell", "qty": 1000, "why": "exit"}], "2024-01-03", tmp_path)
+    assert fills[0]["qty"] == pytest.approx(1500.0)
+    assert "600000" not in a["positions"]
+
+
+def test_rebalance_mask_iso_year_boundary():
+    from strategies.common import rebalance_mask
+
+    # 2024-12-30 (周一) 与 2025-01-02 (周四) 同属 ISO 2025年第1周，不应在周四重复调仓
+    idx = pd.Index(["2024-12-30", "2024-12-31", "2025-01-02", "2025-01-03", "2025-01-06"])
+    m = rebalance_mask(idx, "W")
+    assert list(m.values) == [True, False, False, False, True]
+
+

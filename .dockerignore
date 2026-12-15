@@ -1,0 +1,10 @@
+.venv
+data/daily
+data/*.csv
+data/manifest.json
+paper/state
+reports
+backtests/results
+__pycache__
+.pytest_cache
+*.pyc

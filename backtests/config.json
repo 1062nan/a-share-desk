@@ -1,0 +1,5 @@
+{
+ "start": "2015-01-05",
+ "split": "2023-05-15",
+ "note": "split fixed at creation: tune on dates < split; dates >= split are the untouched 30%"
+}

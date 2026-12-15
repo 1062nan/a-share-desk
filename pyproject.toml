@@ -1,0 +1,25 @@
+[project]
+name = "a-share-desk"
+version = "0.1.0"
+description = "China A-share AI research and paper trading desk"
+authors = [
+    { name = "Antigravity", email = "noreply@github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "akshare>=1.20.78",
+    "baostock>=0.9.4",
+    "google-genai>=3.9.0",
+    "numpy>=2.5.5",
+    "pandas>=3.1.2",
+    "pytest>=9.2.0",
+]
+
+[project.scripts]
+a-share-desk = "a_share_desk:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+[tool.pytest.ini_options]
+pythonpath = ["."]

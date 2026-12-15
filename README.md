@@ -1,0 +1,161 @@
+# 中国 A 股 AI 研究与纸面交易台 (China A-Share AI Trading Desk)
+
+参考 Gemini 4 Neon 研究交易台架构，针对**中国沪深 A 股市场微结构**从零改造的多智能体研究与全天候纸面交易系统。
+
+> **立场声明**：本系统**只做研究与纸面交易**。任何 Agent 永远看不到实盘或券商密钥；仓位大小永远不交给大模型，只由纯 Python 风控墙 [`risk/engine.py`](risk/engine.py) 决定；策略能否从回测升到纸面或实盘，只能由人亲手签字。
+
+---
+
+## 一、与美股/加密原版的核心差异（A 股本地化）
+
+| 维度 | 原版（美股 / 加密货币） | 本台（沪深 A 股） | 代码位置 |
+|---|---|---|---|
+| **交易制度** | T+0、可做空、连续撮合 | **T+1**（当日买次日卖）、**仅做多**、100 股一手（科创板 688 最少 200 股起） | `backtests/ashare.py`, `risk/engine.py` |
+| **涨跌停与停牌** | 无统一涨跌停 | 主板 ±10%、创业板/科创板 ±20%（2020-08-24 前创业板 ±10%）、ST ±5%；涨停开盘买不进、跌停开盘卖不出、停牌跳过 | `backtests/ashare.py`, `backtests/engine.py`, `desk/paper.py` |
+| **交易成本** | 双边 10 bps 估测 | 佣金万 2.5（**最低 5 元**）+ 印花税（**仅卖出**，2023-08-28 前 0.1%，之后 0.05%）+ 过户费（2022-04-29 前 0.002%，之后 0.001%）+ 单边 10 bps 滑点 | `backtests/ashare.py` |
+| **复权与幸存者偏差** | 交易所 K 线 | 不复权成交价（判断涨跌停与整手）+ 后复权因子（收益与除权除息调仓）；标记停牌缺口；`--universe all` 支持全市场含退市股 | `data/fetch.py`, `backtests/engine.py` |
+| **数据源抗封禁** | Binance `ccxt` | 历史日线走新浪（`akshare` `stock_zh_a_hist_sina`），盘中实时估值走腾讯（`qt.gtimg.cn`），避开云服务器 IP 对东财/Baostock 的封禁 | `data/fetch.py`, `desk/jobs.py` |
+| **基准与及格线** | 绝对收益 | 相对**沪深 300** 日超额收益 `t > 3.0`、交易 ≥ 100 笔、样本外 30% 超额 > 0 且无幸存者偏差 | `backtests/run.py`, `.agents/skills/backtest-checks/SKILL.md` |
+
+---
+
+## 二、系统架构与分工
+
+```text
+                        你（唯一决定实盘与否的人）
+                                   │
+                        研究主管 (head-of-research)
+                                   │
+   ┌──────────────┬──────────────┬─┴────────────┬──────────────┐
+数据工程师       量化研究员      回测员         风控分析师       独立核查员
+data-engineer    quant          backtester     risk-analyst    verifier (model: pro)
+只写 data/      只写 strategies/  只跑脚本       对照 limits.md    只读，永不改代码
+```
+
+- **台规与禁线**：见 [`AGENTS.md`](AGENTS.md) 与 [`.agents/agents/`](.agents/agents/)（每个角色都有一条 `Your one never`）。
+- **硬风控墙**：[`risk/engine.py`](risk/engine.py) 内**零 AI / 零网络调用**（单元测试用 AST 静态强制校验）。
+- **代码级熔断**：单日亏损 ≥ 2% 停开新仓、纸面回撤 ≥ 10% 熔断、回撤超过最差回测 1.5 倍写入 `HALT`、盘中 `watch` 失联写入 `HALT`。
+
+---
+
+## 三、目录结构
+
+```text
+a-share-desk/
+├── AGENTS.md                  # 台规：所有 Agent 开工前必读
+├── .agents/
+│   ├── agents/*.md            # 6 个角色设定（含 model: pro 独立 verifier）
+│   └── skills/backtest-checks/ # 共用回测验收清单
+├── data/
+│   ├── fetch.py               # 新浪日线 + 复权因子 + 交易日历 + 指数基准 + 缺口标记
+│   └── manifest.json          # 数据健康报告（不悄悄补缺口）
+├── strategies/
+│   ├── common.py              # 因果调仓掩码与横截面排序
+│   ├── reversal_5d/           # 示例1：短期反转
+│   ├── low_vol/               # 示例2：低波动
+│   └── momentum_trend/        # 示例3：动量+大盘过滤（对照组）
+├── backtests/
+│   ├── ashare.py              # A 股成本/涨跌停/一手规则单一事实来源
+│   ├── engine.py              # 组合回测引擎（T+1/次日开盘/退市强平）
+│   ├── config.json            # 固定 70%/30% 时间切分点（2023-05-15）
+│   └── run.py                 # tune / final / monitor / verify（只读复核）
+├── risk/
+│   ├── engine.py              # 纯代码风控墙（人类只读锁定）
+│   └── limits.md              # 风控参数说明
+├── desk/
+│   ├── config.json            # 当前纸面策略与五阶梯状态
+│   ├── paper.py               # 本地账本撮合（与回测同套规则，除权自动调股）
+│   ├── jobs.py                # 定时任务：night / premarket / watch
+│   ├── llm.py                 # 可选：Gemini 写盘前晨报文字（不进信号/仓位）
+│   ├── dashboard.py           # 单文件响应式中文看板（红涨绿跌、SVG 净值图）
+│   └── serve.py               # 只读看板 HTTP 服务
+├── prompts/swarm_prompts.md   # 复制即用的 /swarm 提示词与 Pro 省额度指南
+├── deploy/
+│   ├── cloudshell_run.sh      # Google Cloud Shell 零账单快速启动
+│   └── deploy.sh              # Google Cloud Run + Cloud Scheduler 全天托管部署
+├── Dockerfile                 # 云端容器镜像
+└── tests/test_desk.py         # 风控/A股规则/撮合/未来函数/看板 单元测试
+```
+
+---
+
+## 四、本地快速启动
+
+```bash
+cd a-share-desk
+uv sync
+
+# 1. 跑单元测试
+uv run pytest -q
+
+# 2. 拉取沪深300成分股近10年日线（仅初筛，正式研究用 --universe all）
+uv run python data/fetch.py --universe hs300 --start 2015-01-01
+
+# 3. 仅在前 70% 调参，然后在封存 30% 跑一次 final，最后由核查员只读 verify
+uv run python backtests/run.py low_vol --phase tune
+uv run python backtests/run.py low_vol --phase final
+uv run python backtests/run.py low_vol --phase verify
+
+# 4. 运行风控示例与纸面流水线
+uv run python -m risk.engine --demo
+uv run python -m desk.jobs night --force --skip-fetch
+uv run python -m desk.jobs premarket --force
+uv run python -m desk.jobs watch --force
+```
+
+在 Antigravity 中使用时，把聊天模型选为 **Orchestrator · Gemini 4 Neon High**，然后按 [`prompts/swarm_prompts.md`](prompts/swarm_prompts.md) 复制 `/swarm` 指令即可。
+
+---
+
+## 五、部署到 Google Cloud
+
+### 方式 A：Google Cloud Shell 零账单立即跑（推荐先试）
+
+打开 [Google Cloud Shell](https://shell.cloud.google.com/)，把本项目传上去或克隆后运行：
+
+```bash
+bash deploy/cloudshell_run.sh
+```
+
+脚本会自动安装 `uv`、复用或拉取行情、依次跑完 `night -> premarket -> watch`，并在 `8080` 端口启动只读看板；点击 Cloud Shell 右上角 **Web Preview → Preview on port 8080** 即可查看实时看板。
+
+### 方式 B：Google Cloud Run + Cloud Scheduler 全天候托管（合上电脑也自动跑）
+
+在已开通计费的 Google Cloud 项目中执行（在 Cloud Shell 里运行最佳）：
+
+```bash
+# 默认部署在 asia-east2（香港，离 A 股数据源延迟最低）；若优先用免费额度层 Region 可设 REGION=asia-east1（台湾）
+bash deploy/deploy.sh YOUR_PROJECT_ID
+
+# 可选：若需要 Gemini 生成晨报文字，传 GEMINI_API_KEY（纯代码模板不传也能完整运行）
+GEMINI_API_KEY="your-key" bash deploy/deploy.sh YOUR_PROJECT_ID
+```
+
+脚本会自动完成：
+1. 创建 GCS 状态桶 `gs://YOUR_PROJECT_ID-ashare-desk` 挂载为 `/state`（存放行情、纸面账本 `paper/state/`、报告 `reports/`，与镜像完全解耦）。
+2. 创建最小权限服务账号 `desk-runner` 与 `desk-scheduler`（不含任何实盘或券商密钥）。
+3. 构建并推送容器镜像，部署 3 个 Cloud Run Jobs 与 1 个只读看板 Service：
+   - `desk-night`：交易日 **18:30 北京时间**（`30 18 * * 1-5`）— 更新数据 → 撮合昨日提议 → 收盘估值 → 代码级熔断检查 → 研究监控 → 经风控墙生成明日提议
+   - `desk-premarket`：交易日 **08:45 北京时间**（`45 8 * * 1-5`）— 生成盘前晨报
+   - `desk-watch`：交易日盘中 **每 30 分钟**（`*/30 9-15 * * 1-5`）— 腾讯实时行情心跳与盘中回撤盯盘
+   - `desk-dashboard`：只读 HTTP 看板（默认需 IAM 鉴权，通过 `gcloud run services proxy desk-dashboard --region asia-east2 --port 8080` 本地安全预览；若需公网链接可设 `PUBLIC_DASHBOARD=1`）
+4. **加速首次云端初始化（可选）**：可在运行 `deploy.sh` 之前先把本地拉好的 `data/` 同步到桶里，免去云端首跑 5 分钟拉数据：
+   ```bash
+   gcloud storage rsync -r data/ gs://YOUR_PROJECT_ID-ashare-desk/data/
+   ```
+
+---
+
+## 六、锁死风控墙与紧急熔断
+
+在你把台子交给 `/swarm` 自由探索策略前，先把风控文件设为只读：
+
+```bash
+chmod a-w risk/engine.py risk/limits.md
+```
+
+**紧急停止（Kill Switch）**：
+- 本地：`echo "manual stop" > paper/state/HALT`
+- 云端：`echo "manual stop" | gcloud storage cp - gs://YOUR_PROJECT_ID-ashare-desk/paper/HALT`
+
+台子恢复交易必须由**人类**手动检查日志并删除 `HALT` 文件。

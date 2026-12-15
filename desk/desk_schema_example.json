@@ -1,0 +1,42 @@
+{
+  "generated_at": "2026-12-15T18:35:00+08:00",
+  "trade_date": "2026-12-15",
+  "next_trade_date": "2026-12-16",
+  "mode": "paper",
+  "plumbing_test": true,
+  "paper_strategy": "low_vol",
+  "halt": {"halted": false, "reasons": []},
+  "account": {"init_cash": 1000000, "equity": 1012345.6, "cash": 402345.6, "exposure": 610000.0,
+               "pnl_today": -3456.7, "pnl_today_pct": -0.0034, "peak_equity": 1020000.0, "drawdown": -0.0075,
+               "positions_count": 5},
+  "positions": [
+    {"code": "600900", "name": "长江电力", "qty": 5000, "buy_date": "2026-12-01", "avg_cost": 28.10, "last": 28.55,
+     "value": 142750.0, "pnl": 2250.0, "pnl_pct": 0.016, "stop": 26.9, "target": 29.9, "strategy": "low_vol"}
+  ],
+  "proposals": [
+    {"code": "601088", "name": "中国神华", "side": "buy", "entry": 40.12, "stop": 38.5, "target": 42.55,
+     "qty": 3000, "decision": "APPROVED", "reason": "APPROVED", "strategy": "low_vol"},
+    {"code": "300750", "name": "宁德时代", "side": "buy", "entry": 250.0, "stop": 240.0, "target": 262.0,
+     "qty": 0, "decision": "REJECTED", "reason": "REJECT: reward too small for the risk", "strategy": "low_vol"}
+  ],
+  "fills": [
+    {"date": "2026-12-15", "code": "600900", "name": "长江电力", "side": "buy", "qty": 5000, "price": 28.13, "fee": 35.2, "note": "filled at open"},
+    {"date": "2026-12-15", "code": "000333", "name": "美的集团", "side": "buy", "qty": 0, "price": 0, "fee": 0, "note": "unfilled: limit-up at open"}
+  ],
+  "equity_history": [{"date": "2026-12-01", "equity": 1000000, "bench": 3950.1}, {"date": "2026-12-15", "equity": 1012345.6, "bench": 3998.3}],
+  "strategies": [
+    {"strategy": "low_vol", "rule": "低波动：每月第一个交易日…", "verdict": "NOT AN EDGE",
+     "reasons": ["t-stat of daily excess 1.2 <= 3.0"], "n_tried_total": 9,
+     "in_sample": {"ann_return": 0.08, "excess_ann": 0.03, "sharpe": 0.6, "max_drawdown": -0.25, "tstat_daily_excess": 1.1, "trades": 300},
+     "out_of_sample": {"ann_return": 0.05, "excess_ann": 0.02, "sharpe": 0.4, "max_drawdown": -0.18, "tstat_daily_excess": 0.6, "trades": 120},
+     "full": {"ann_return": 0.07, "excess_ann": 0.03, "sharpe": 0.55, "max_drawdown": -0.25, "tstat_daily_excess": 1.2, "trades": 420},
+     "split": "2023-07-10", "lookahead_ok": true,
+     "equity_curve": {"dates": ["2015-01-05", "2026-12-15"], "equity": [1000000, 2100000], "bench": [3600, 3998]}}
+  ],
+  "data_health": {"fetched_at": "2026-12-15T18:31:00+08:00", "universe": "hs300", "codes": 300, "ok": 300, "errors": 0,
+                   "missing_days_total": 1234, "stocks_with_gaps": 80, "survivorship_note": "..."},
+  "watch": {"last_heartbeat": "2026-12-15T14:30:00+08:00", "quote_source_ok": true, "intraday_pnl_pct": -0.002},
+  "risk_limits": {"RISK_PER_TRADE": 0.005, "MAX_EXPOSURE": 1.0, "MAX_SINGLE_NAME": 0.2, "MAX_DAILY_LOSS": 0.02,
+                   "MAX_POSITIONS": 8, "MIN_REWARD": 1.5, "MAX_DRAWDOWN_HALT": 0.1},
+  "ladder": {"current_rung": 3, "rungs": ["回测通过核查", "封存30%通过", "纸面30天", "实盘10%仓位", "全仓"]}
+}
