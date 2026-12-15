@@ -23,11 +23,13 @@ import pandas as pd
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from backtests.ashare import exchange_prefix  # noqa: E402
+from backtests.ashare import board as ashare_board, exchange_prefix  # noqa: E402
 
 DATA = Path(os.environ.get("DESK_DATA", Path(__file__).resolve().parent))
 DAILY = DATA / "daily"
 COLS = ["date", "open", "high", "low", "close", "volume", "amount", "turnover", "hfq_factor"]
+BENCHMARKS = ("sh000300", "sh000905", "sz399006", "sh000688")
+INDEX_UNIVERSES = {"hs300": "000300", "csi500": "000905", "chinext": "399006", "star50": "000688"}
 _TLS = threading.local()
 
 
@@ -73,21 +75,28 @@ def fetch_calendar():
 
 def fetch_benchmarks():
     ak = _ak()
-    for sym in ("sh000300", "sh000905"):
-        df = retry(lambda: ak.index_zh_daily_sina(symbol=sym))
+    for sym in BENCHMARKS:
+        df = retry(lambda s=sym: ak.index_zh_daily_sina(symbol=s))
         df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
         df.to_csv(DATA / f"bench_{sym[2:]}.csv", index=False)
+
+
+def _fetch_index_cons(ak, sym: str, source: str) -> pd.DataFrame:
+    df = retry(lambda s=sym: ak.index_stock_cons(symbol=s))
+    df = df.rename(columns={"品种代码": "code", "品种名称": "name", "纳入日期": "included"})
+    df["code"] = df["code"].astype(str).str.zfill(6)
+    df["source"] = source
+    return df[["code", "name", "included", "source"]].drop_duplicates("code")
 
 
 def universe(name: str, start: str) -> pd.DataFrame:
     """返回 code,name,source。"""
     ak = _ak()
-    if name in ("hs300", "csi500"):
-        sym = {"hs300": "000300", "csi500": "000905"}[name]
-        df = retry(lambda: ak.index_stock_cons(symbol=sym))
-        df = df.rename(columns={"品种代码": "code", "品种名称": "name", "纳入日期": "included"})
-        df["source"] = name
-        return df[["code", "name", "included", "source"]].drop_duplicates("code")
+    if name in INDEX_UNIVERSES:
+        return _fetch_index_cons(ak, INDEX_UNIVERSES[name], name)
+    if name == "core":
+        parts = [_fetch_index_cons(ak, sym, "core") for sym in ("000300", "399006", "000688")]
+        return pd.concat(parts, ignore_index=True).drop_duplicates("code")
     if name == "all":
         cur = retry(lambda: ak.stock_info_a_code_name()).rename(columns={"code": "code", "name": "name"})
         cur["source"] = "listed"
@@ -109,6 +118,14 @@ def universe(name: str, start: str) -> pd.DataFrame:
         df["code"] = df["code"].astype(str).str.zfill(6)
         return df[df["code"].str.match(r"^(60|00|30|68)")]
     raise SystemExit(f"unknown universe {name}")
+
+
+def count_boards(codes) -> dict[str, int]:
+    counts = {"main": 0, "chinext": 0, "star": 0}
+    for c in codes:
+        b = ashare_board(str(c).zfill(6))
+        counts[b] = counts.get(b, 0) + 1
+    return counts
 
 
 def merge_universe(uni: pd.DataFrame, universe_path: Path, name: str) -> pd.DataFrame:
@@ -238,17 +255,30 @@ def gap_report(codes, cal: pd.Series) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--universe", default="hs300", choices=["hs300", "csi500", "all"])
+    ap.add_argument("--universe", default="core", choices=["hs300", "csi500", "chinext", "star50", "core", "all"])
     ap.add_argument("--codes", default="")
     ap.add_argument("--start", default="2015-01-01")
     ap.add_argument("--end", default=pd.Timestamp.now(tz="Asia/Shanghai").strftime("%Y-%m-%d"))
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--skip-existing", action="store_true")
+    ap.add_argument("--benchmarks-only", action="store_true")
     a = ap.parse_args()
     DAILY.mkdir(parents=True, exist_ok=True)
 
     cal = fetch_calendar()
     fetch_benchmarks()
+    bench_codes = [s[2:] for s in BENCHMARKS]
+    if a.benchmarks_only:
+        mf = DATA / "manifest.json"
+        manifest = json.loads(mf.read_text()) if mf.exists() else {}
+        stock_codes = list((manifest.get("per_stock") or {}).keys()) or [p.stem for p in sorted(DAILY.glob("*.csv"))]
+        manifest["benchmarks"] = bench_codes
+        manifest["board_counts"] = count_boards(stock_codes)
+        manifest["benchmarks_fetched_at"] = pd.Timestamp.now(tz="Asia/Shanghai").isoformat()
+        mf.write_text(json.dumps(manifest, ensure_ascii=False, indent=1))
+        print(f"benchmarks updated: {bench_codes} | board_counts={manifest['board_counts']}", flush=True)
+        return
+
     if a.codes:
         uni = pd.DataFrame({"code": a.codes.split(","), "name": "", "source": "manual"})
     else:
@@ -309,6 +339,8 @@ def main():
         "skipped": n_skip,
         "no_data": n_nodata,
         "errors": errors,
+        "benchmarks": bench_codes,
+        "board_counts": count_boards(gaps.keys()),
         "missing_days_total": total_missing,
         "stocks_with_gaps": len([v for v in gaps.values() if v["missing_days"] > 0]),
         "duplicates_total": sum(v["duplicates"] for v in gaps.values()),

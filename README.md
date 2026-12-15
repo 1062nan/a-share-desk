@@ -10,12 +10,12 @@
 
 | 维度 | 原版（美股 / 加密货币） | 本台（沪深 A 股） | 代码位置 |
 |---|---|---|---|
-| **交易制度** | T+0、可做空、连续撮合 | **T+1**（当日买次日卖）、**仅做多**、100 股一手（科创板 688 最少 200 股起） | `backtests/ashare.py`, `risk/engine.py` |
-| **涨跌停与停牌** | 无统一涨跌停 | 主板 ±10%、创业板/科创板 ±20%（2020-08-24 前创业板 ±10%）、ST ±5%；涨停开盘买不进、跌停开盘卖不出、停牌跳过 | `backtests/ashare.py`, `backtests/engine.py`, `desk/paper.py` |
+| **交易制度** | T+0、可做空、连续撮合 | **T+1**（当日买次日卖）、**仅做多**、主板/创业板 100 股一手（科创板 688/689 最少 200 股起、1 股递增） | `backtests/ashare.py`, `risk/engine.py` |
+| **涨跌停与停牌** | 无统一涨跌停 | 主板 ±10%、创业板(300/301/302)/科创板(688/689) ±20%（2020-08-24 前创业板 ±10%）、主板 ST ±5%；涨停开盘买不进、跌停开盘卖不出、停牌跳过 | `backtests/ashare.py`, `backtests/engine.py`, `desk/paper.py` |
 | **交易成本** | 双边 10 bps 估测 | 佣金万 2.5（**最低 5 元**）+ 印花税（**仅卖出**，2023-08-28 前 0.1%，之后 0.05%）+ 过户费（2022-04-29 前 0.002%，之后 0.001%）+ 单边 10 bps 滑点 | `backtests/ashare.py` |
-| **复权与幸存者偏差** | 交易所 K 线 | 不复权成交价（判断涨跌停与整手）+ 后复权因子（收益与除权除息调仓）；标记停牌缺口；`--universe all` 支持全市场含退市股 | `data/fetch.py`, `backtests/engine.py` |
-| **数据源抗封禁** | Binance `ccxt` | 历史日线走新浪（`akshare` `stock_zh_a_hist_sina`），盘中实时估值走腾讯（`qt.gtimg.cn`），避开云服务器 IP 对东财/Baostock 的封禁 | `data/fetch.py`, `desk/jobs.py` |
-| **基准与及格线** | 绝对收益 | 相对**沪深 300** 日超额收益 `t > 3.0`、交易 ≥ 100 笔、样本外 30% 超额 > 0 且无幸存者偏差 | `backtests/run.py`, `.agents/skills/backtest-checks/SKILL.md` |
+| **复权与幸存者偏差** | 交易所 K 线 | 不复权成交价（判断涨跌停与整手）+ 后复权因子（收益与除权除息调仓）；标记停牌缺口；`--universe all` 支持全市场含退市股（覆盖主板+创业板+科创板） | `data/fetch.py`, `backtests/engine.py` |
+| **数据源抗封禁** | Binance `ccxt` | 历史日线与沪深300/中证500/创业板指/科创50基准走新浪（`akshare`），盘中实时估值与三大指数走腾讯（`qt.gtimg.cn`），避开云服务器封禁 | `data/fetch.py`, `desk/jobs.py` |
+| **基准与及格线** | 绝对收益 | 相对对应指数基准（默认**沪深 300**，可选 `399006` 创业板指 / `000688` 科创 50）日超额收益 `t > 3.0`、交易 ≥ 100 笔、样本外 30% 超额 > 0 且无幸存者偏差 | `backtests/run.py`, `.agents/skills/backtest-checks/SKILL.md` |
 
 ---
 
@@ -33,7 +33,7 @@ data-engineer    quant          backtester     risk-analyst    verifier (model: 
 ```
 
 - **台规与禁线**：见 [`AGENTS.md`](AGENTS.md) 与 [`.agents/agents/`](.agents/agents/)（每个角色都有一条 `Your one never`）。
-- **硬风控墙**：[`risk/engine.py`](risk/engine.py) 内**零 AI / 零网络调用**（单元测试用 AST 静态强制校验）。
+- **硬风控墙**：[`risk/engine.py`](risk/engine.py) 内**零 AI / 零网络调用**（单元测试用 AST 静态强制校验）。创业板与科创板默认已启用（实盘须确认券商权限已开通）；**实盘只输出风控审批单，仓库与 Agent 永远不存放券商账号或密钥**。
 - **代码级熔断**：单日亏损 ≥ 2% 停开新仓、纸面回撤 ≥ 10% 熔断、回撤超过最差回测 1.5 倍写入 `HALT`、盘中 `watch` 失联写入 `HALT`。
 
 ---
@@ -47,8 +47,8 @@ a-share-desk/
 │   ├── agents/*.md            # 6 个角色设定（含 model: pro 独立 verifier）
 │   └── skills/backtest-checks/ # 共用回测验收清单
 ├── data/
-│   ├── fetch.py               # 新浪日线 + 复权因子 + 交易日历 + 指数基准 + 缺口标记
-│   └── manifest.json          # 数据健康报告（不悄悄补缺口）
+│   ├── fetch.py               # 新浪日线 + 复权因子 + 交易日历 + 四大指数基准 + 缺口标记
+│   └── manifest.json          # 数据健康报告（含分板块统计，不悄悄补缺口）
 ├── strategies/
 │   ├── common.py              # 因果调仓掩码与横截面排序
 │   ├── reversal_5d/           # 示例1：短期反转
@@ -56,18 +56,18 @@ a-share-desk/
 │   └── momentum_trend/        # 示例3：动量+大盘过滤（对照组）
 ├── backtests/
 │   ├── ashare.py              # A 股成本/涨跌停/一手规则单一事实来源
-│   ├── engine.py              # 组合回测引擎（T+1/次日开盘/退市强平）
+│   ├── engine.py              # 组合回测引擎（T+1/次日开盘/分板块过滤/退市强平）
 │   ├── config.json            # 固定 70%/30% 时间切分点（2023-05-15）
-│   └── run.py                 # tune / final / monitor / verify（只读复核）
+│   └── run.py                 # tune / final / monitor / verify（支持 --boards / --bench）
 ├── risk/
 │   ├── engine.py              # 纯代码风控墙（人类只读锁定）
 │   └── limits.md              # 风控参数说明
 ├── desk/
-│   ├── config.json            # 当前纸面策略与五阶梯状态
+│   ├── config.json            # 当前纸面策略、universe 与五阶梯状态
 │   ├── paper.py               # 本地账本撮合（与回测同套规则，除权自动调股）
 │   ├── jobs.py                # 定时任务：night / premarket / watch
 │   ├── llm.py                 # 可选：Gemini 写盘前晨报文字（不进信号/仓位）
-│   ├── dashboard.py           # 单文件响应式中文看板（红涨绿跌、SVG 净值图）
+│   ├── dashboard.py           # 单文件响应式中文看板（三大指数、板块标签、SVG 净值图）
 │   └── serve.py               # 只读看板 HTTP 服务
 ├── prompts/swarm_prompts.md   # 复制即用的 /swarm 提示词与 Pro 省额度指南
 ├── deploy/
@@ -88,13 +88,17 @@ uv sync
 # 1. 跑单元测试
 uv run pytest -q
 
-# 2. 拉取沪深300成分股近10年日线（仅初筛，正式研究用 --universe all）
-uv run python data/fetch.py --universe hs300 --start 2015-01-01
+# 2. 拉取核心池日线（沪深300+创业板指+科创50，兼顾三板块初筛；正式全市场用 --universe all；单板块用 --universe chinext / star50）
+uv run python data/fetch.py --universe core --start 2015-01-01
 
 # 3. 仅在前 70% 调参，然后在封存 30% 跑一次 final，最后由核查员只读 verify
 uv run python backtests/run.py low_vol --phase tune
 uv run python backtests/run.py low_vol --phase final
 uv run python backtests/run.py low_vol --phase verify
+
+# 单独按板块回测（例：仅创业板对比创业板指 / 仅科创板对比科创50）
+uv run python backtests/run.py low_vol --phase final --boards chinext --bench 399006
+uv run python backtests/run.py low_vol --phase final --boards star --bench 000688
 
 # 4. 运行风控示例与纸面流水线
 uv run python -m risk.engine --demo
@@ -115,9 +119,10 @@ uv run python -m desk.jobs watch --force
 
 ```bash
 bash deploy/cloudshell_run.sh
+# 若需拉取沪深全市场（含所有上市+退市主力/创业/科创板）：UNIVERSE=all bash deploy/cloudshell_run.sh
 ```
 
-脚本会自动安装 `uv`、复用或拉取行情、依次跑完 `night -> premarket -> watch`，并在 `8080` 端口启动只读看板；点击 Cloud Shell 右上角 **Web Preview → Preview on port 8080** 即可查看实时看板。
+脚本会自动安装 `uv`、复用或拉取核心池行情（`core` 覆盖主板+创业板+科创板）、依次跑完 `night -> premarket -> watch`，并在 `8080` 端口启动只读看板；点击 Cloud Shell 右上角 **Web Preview → Preview on port 8080** 即可查看实时看板。
 
 ### 方式 B：Google Cloud Run + Cloud Scheduler 全天候托管（合上电脑也自动跑）
 

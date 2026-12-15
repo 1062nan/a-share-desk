@@ -21,7 +21,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from backtests import engine  # noqa: E402
+from backtests import ashare, engine  # noqa: E402
 from desk import paper  # noqa: E402
 from risk import engine as risk  # noqa: E402
 
@@ -30,6 +30,11 @@ DATA = engine.DATA
 REPORTS = Path(os.environ.get("DESK_REPORTS", ROOT / "reports"))
 RESULTS = Path(os.environ.get("DESK_RESULTS", ROOT / "backtests" / "results"))
 CFG = json.loads((ROOT / "desk" / "config.json").read_text())
+BOARD_INDICES = [
+    ("csi300", "000300", "sh000300", "沪深300"),
+    ("chinext", "399006", "sz399006", "创业板指"),
+    ("star50", "000688", "sh000688", "科创50"),
+]
 
 
 def now():
@@ -58,6 +63,37 @@ def log(msg):
     print(f"[{now():%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
 
 
+def _board_counts_from_manifest(manifest: dict) -> dict[str, int]:
+    if isinstance(manifest.get("board_counts"), dict):
+        return manifest["board_counts"]
+    per = manifest.get("per_stock")
+    if isinstance(per, dict) and per:
+        counts = {"main": 0, "chinext": 0, "star": 0}
+        for c in per:
+            b = ashare.board(str(c).zfill(6))
+            counts[b] = counts.get(b, 0) + 1
+        return counts
+    return {}
+
+
+def _latest_bench_indices(as_of: str | None = None) -> dict:
+    out = {}
+    for key, code, _sym, label in BOARD_INDICES:
+        f = DATA / f"bench_{code}.csv"
+        if not f.exists():
+            continue
+        df = pd.read_csv(f, usecols=["date", "close"], dtype={"date": str})
+        if as_of:
+            df = df[df["date"] <= as_of]
+        if df.empty:
+            continue
+        last = float(df["close"].iloc[-1])
+        pre = float(df["close"].iloc[-2]) if len(df) >= 2 else last
+        chg_pct = round(last / pre - 1, 4) if pre > 0 else 0.0
+        out[key] = {"code": code, "name": label, "price": round(last, 2), "preclose": round(pre, 2), "chg_pct": chg_pct}
+    return out
+
+
 def load_strategy_results() -> list:
     out = []
     for d in sorted(RESULTS.glob("*/")):
@@ -79,16 +115,30 @@ def build_desk(acct, date, pending, fills, extra=None) -> dict:
     for code, p in acct["positions"].items():
         val = p["qty"] * p["last"]
         exposure += val
-        positions.append({"code": code, "name": p.get("name") or nm.get(code, ""), "qty": round(p["qty"], 2),
+        positions.append({"code": code, "name": p.get("name") or nm.get(code, ""),
+                          "board": ashare.board(code), "board_label": ashare.board_label(code),
+                          "qty": round(p["qty"], 2),
                           "buy_date": p["buy_date"], "avg_cost": round(p["avg_cost"], 3), "last": p["last"],
                           "value": round(val, 2), "pnl": round(val - p["qty"] * p["avg_cost"], 2),
                           "pnl_pct": round(p["last"] / p["avg_cost"] - 1, 4), "stop": round(p["stop"], 2),
                           "target": round(p["target"], 2), "strategy": p.get("strategy")})
+    raw_props = (pending or {}).get("proposals", [])
+    proposals = [
+        {**pr,
+         "board": pr.get("board") or ashare.board(str(pr.get("code", ""))),
+         "board_label": pr.get("board_label") or ashare.board_label(str(pr.get("code", "")))}
+        for pr in raw_props
+    ]
     eq = acct["equity"]
     hist = acct.get("equity_history", [])
     prev = hist[-2]["equity"] if len(hist) >= 2 else acct["init_cash"]
     manifest = json.loads((DATA / "manifest.json").read_text()) if (DATA / "manifest.json").exists() else {}
     watch = paper.load_json("watch.json", {})
+    dh = {k: (len(v) if k == "errors" else v) for k, v in manifest.items() if k != "per_stock"}
+    if not dh.get("board_counts"):
+        bc = _board_counts_from_manifest(manifest)
+        if bc:
+            dh["board_counts"] = bc
     desk = {
         "generated_at": now().isoformat(timespec="seconds"), "trade_date": date,
         "next_trade_date": pending.get("for_date") if pending else None, "mode": "paper",
@@ -99,14 +149,16 @@ def build_desk(acct, date, pending, fills, extra=None) -> dict:
                     "pnl_today_pct": round(eq / prev - 1, 4) if prev else None, "peak_equity": round(acct["peak_equity"], 2),
                     "drawdown": round(eq / acct["peak_equity"] - 1, 4), "positions_count": len(positions)},
         "positions": positions,
-        "proposals": (pending or {}).get("proposals", []),
+        "proposals": proposals,
         "fills": (fills or [])[-50:],
         "equity_history": hist[-500:],
         "strategies": load_strategy_results(),
-        "data_health": {k: (len(v) if k == "errors" else v) for k, v in manifest.items() if k != "per_stock"},
+        "data_health": dh,
         "watch": watch,
+        "indices": watch.get("indices") or _latest_bench_indices(date),
         "risk_limits": {k: getattr(risk, k) for k in ("RISK_PER_TRADE", "MAX_EXPOSURE", "MAX_SINGLE_NAME", "MAX_DAILY_LOSS",
-                                                      "MAX_POSITIONS", "MIN_REWARD", "MAX_DRAWDOWN_HALT")},
+                                                      "MAX_POSITIONS", "MIN_REWARD", "MAX_DRAWDOWN_HALT",
+                                                      "ALLOW_CHINEXT", "ALLOW_STAR", "ALLOW_BSE", "ALLOW_ST")},
         "ladder": {"current_rung": CFG.get("ladder_rung", 1),
                    "rungs": ["回测通过核查", "封存30%通过", "纸面30天", "实盘10%仓位", "全仓"]},
     }
@@ -164,7 +216,8 @@ def make_proposals(acct, date, nxt, pnl_today) -> list:
         if why:
             prop = risk.Proposal(code, "sell", px, pos["stop"], pos["target"], pos.get("name") or nm.get(code, ""))
             qty, reason = risk.check(prop, a, nxt)
-            out.append({"code": code, "name": prop.name, "side": "sell", "entry": px, "stop": None, "target": None,
+            out.append({"code": code, "name": prop.name, "board": ashare.board(code), "board_label": ashare.board_label(code),
+                        "side": "sell", "entry": px, "stop": None, "target": None,
                         "qty": qty, "decision": "APPROVED" if qty else "REJECTED", "reason": reason, "why": why,
                         "strategy": pos.get("strategy")})
     # 保守保护：刻意不从 a.positions 扣除昨日已提交的卖出提议；A 股可能跌停卖不出，未实际成交前不提前释放仓位名额与现金。
@@ -179,7 +232,8 @@ def make_proposals(acct, date, nxt, pnl_today) -> list:
         target = round(entry + 1.6 * (entry - stop), 2)
         prop = risk.Proposal(code, "buy", entry, stop, target, nm.get(code, ""))
         qty, reason = risk.check(prop, a, nxt, prev_close=px)
-        out.append({"code": code, "name": prop.name, "side": "buy", "entry": prop.entry, "stop": prop.stop,
+        out.append({"code": code, "name": prop.name, "board": ashare.board(code), "board_label": ashare.board_label(code),
+                    "side": "buy", "entry": prop.entry, "stop": prop.stop,
                     "target": prop.target, "qty": qty, "decision": "APPROVED" if qty else "REJECTED", "reason": reason,
                     "strategy": strat, "weight": round(float(w[code]), 4)})
         if qty:
@@ -206,7 +260,7 @@ def night(force=False, skip_fetch=False):
         return
     if not skip_fetch:
         log("updating data …")
-        uni = "hs300"
+        uni = CFG.get("universe", "core")
         subprocess.run([sys.executable, str(ROOT / "data" / "fetch.py"), "--universe", uni, "--start", "2015-01-01"], check=False)
     else:
         log("skipping data fetch (--skip-fetch)")
@@ -298,18 +352,51 @@ def premarket(force=False):
 
 
 def tencent_quotes(codes: list[str]) -> dict:
+    if not codes:
+        return {}
     import requests
     from backtests.ashare import exchange_prefix
-    syms = ",".join((exchange_prefix(c) + c) if c != "000300" else "sh000300" for c in codes)
+    syms = ",".join(exchange_prefix(c) + c for c in codes)
     r = requests.get(f"https://qt.gtimg.cn/q={syms}", timeout=10)
     r.encoding = "gbk"
     out = {}
     for line in r.text.strip().split(";"):
-        if "~" not in line:
+        if "~" not in line or '"' not in line:
             continue
         f = line.split('"')[1].split("~")
+        if len(f) < 6:
+            continue
         out[f[2]] = {"name": f[1], "price": float(f[3]), "preclose": float(f[4]), "open": float(f[5])}
     return out
+
+
+def _parse_tencent_index_response(text: str) -> dict:
+    sym_to_meta = {sym: (key, code, label) for key, code, sym, label in BOARD_INDICES}
+    out = {}
+    for line in text.strip().split(";"):
+        if "~" not in line or "=" not in line or '"' not in line:
+            continue
+        lhs, rhs = line.split("=", 1)
+        sym = lhs.strip().removeprefix("v_")
+        if sym not in sym_to_meta:
+            continue
+        key, code, label = sym_to_meta[sym]
+        f = rhs.split('"')[1].split("~")
+        if len(f) < 5:
+            continue
+        price = float(f[3])
+        preclose = float(f[4])
+        chg_pct = round(price / preclose - 1, 4) if preclose > 0 else 0.0
+        out[key] = {"code": code, "name": f[1] or label, "price": price, "preclose": preclose, "chg_pct": chg_pct}
+    return out
+
+
+def tencent_index_quotes() -> dict:
+    import requests
+    syms = ",".join(sym for _key, _code, sym, _label in BOARD_INDICES)
+    r = requests.get(f"https://qt.gtimg.cn/q={syms}", timeout=10)
+    r.encoding = "gbk"
+    return _parse_tencent_index_response(r.text)
 
 
 def watch(force=False):
@@ -325,14 +412,18 @@ def watch(force=False):
     codes = list(acct["positions"])
     w = {"ts": t.isoformat(timespec="seconds"), "date": today}
     try:
-        q = tencent_quotes(codes + ["000300"])
-        w["quote_source_ok"] = True
+        idx_q = tencent_index_quotes()
+        q = tencent_quotes(codes)
+        w["quote_source_ok"] = bool(idx_q)
         mv = sum(acct["positions"][c]["qty"] * q[c]["price"] for c in codes if c in q and q[c]["price"] > 0)
         mv += sum(acct["positions"][c]["qty"] * acct["positions"][c]["last"] for c in codes if c not in q)
         eq = acct["cash"] + mv
         w["intraday_equity"] = round(eq, 2)
         w["intraday_pnl_pct"] = round(eq / acct["equity"] - 1, 4) if acct["equity"] else None
-        w["csi300"] = q.get("000300", {}).get("price")
+        w["indices"] = idx_q
+        w["csi300"] = idx_q.get("csi300", {}).get("price")
+        w["chinext"] = idx_q.get("chinext", {}).get("price")
+        w["star50"] = idx_q.get("star50", {}).get("price")
         if w["intraday_pnl_pct"] is not None and w["intraday_pnl_pct"] <= -risk.MAX_DAILY_LOSS:
             w["alert"] = f"intraday loss {w['intraday_pnl_pct']:.2%} hit daily limit; night job will block new buys"
     except Exception as e:  # noqa: BLE001
@@ -345,6 +436,8 @@ def watch(force=False):
     if f.exists():
         desk = json.loads(f.read_text())
         desk["watch"] = w
+        if w.get("indices"):
+            desk["indices"] = w["indices"]
         desk["generated_at"] = w["ts"]
         publish(desk)
     log(json.dumps(w, ensure_ascii=False))

@@ -33,12 +33,15 @@ def test_risk_no_short_and_t_plus_1():
     assert q == 1000
 
 
-def test_risk_blocks_st_star_limitup_daily_loss_halt():
+def test_risk_blocks_st_star_limitup_daily_loss_halt(monkeypatch):
     assert "ST" in risk.check(risk.Proposal("600001", "buy", 5, 4.8, 5.5, "*ST示例"), acct(), "d")[1]
-    assert "STAR" in risk.check(risk.Proposal("688981", "buy", 90, 85, 100), acct(), "d")[1]
     assert "limit-up" in risk.check(risk.Proposal("600000", "buy", 11.0, 10.5, 12.0), acct(), "d", prev_close=10.0)[1]
     assert "daily loss" in risk.check(risk.Proposal("600000", "buy", 10, 9.5, 11), acct(pnl_today=-2000), "d")[1]
     assert "halted" in risk.check(risk.Proposal("600000", "buy", 10, 9.5, 11), acct(halted=True), "d")[1]
+    monkeypatch.setattr(risk, "ALLOW_STAR", False)
+    assert "STAR" in risk.check(risk.Proposal("688981", "buy", 50, 47.5, 55), acct(), "d")[1]
+    monkeypatch.setattr(risk, "ALLOW_CHINEXT", False)
+    assert "ChiNext" in risk.check(risk.Proposal("302132", "buy", 50, 48, 54), acct(), "d")[1]
 
 
 def test_risk_below_one_lot_rejected():
@@ -60,10 +63,17 @@ def test_fees_min_commission_and_stamp_duty_dates():
 
 
 def test_limits_by_board_and_date():
+    assert ashare.board("302132") == "chinext" and ashare.board_label("302132") == "创业板"
+    assert ashare.board("689009") == "star" and ashare.board_label("689009") == "科创板"
     assert ashare.limit_pct("600000", "2024-01-02") == 0.10
+    assert ashare.limit_pct("600001", "2024-01-02", is_st=True) == 0.05
     assert ashare.limit_pct("300750", "2020-08-21") == 0.10
+    assert ashare.limit_pct("300750", "2020-08-21", is_st=True) == 0.05
     assert ashare.limit_pct("300750", "2020-08-24") == 0.20
+    assert ashare.limit_pct("300750", "2024-01-02", is_st=True) == 0.20
+    assert ashare.limit_pct("302132", "2024-01-02") == 0.20
     assert ashare.limit_pct("688981", "2024-01-02") == 0.20
+    assert ashare.limit_pct("688981", "2024-01-02", is_st=True) == 0.20
     assert ashare.limit_prices("600000", "2024", 10.0) == (11.0, 9.0)
 
 
@@ -76,7 +86,9 @@ def test_open_fill_feasibility():
 
 def test_lot_round():
     assert ashare.lot_round("600000", 1299) == 1200
+    assert ashare.lot_round("302132", 290) == 200
     assert ashare.lot_round("688981", 199) == 0 and ashare.lot_round("688981", 257) == 257
+    assert ashare.lot_round("689009", 201) == 201
 
 
 # ---------------- 回测引擎（合成数据）----------------
@@ -160,11 +172,16 @@ def test_risk_edge_cases_and_star_boundary(monkeypatch):
     assert "Beijing" in risk.check(risk.Proposal("830799", "buy", 10.0, 9.5, 11.0), acct(), "d")[1]
     assert "Beijing" in risk.check(risk.Proposal("920001", "buy", 10.0, 9.5, 11.0), acct(), "d")[1]
     assert "already holding" in risk.check(risk.Proposal("000001", "buy", 10.0, 9.5, 11.0), acct(positions={"000001": {"qty": 100, "buy_date": "x"}}), "d")[1]
-    # 科创板 200 股门槛边界（开启 ALLOW_STAR 时）
-    monkeypatch.setattr(risk, "ALLOW_STAR", True)
-    # 0.5% * 100000 / 2.5 = 200 股 -> 正好 200 股通过
+    # 创业板 302132 与科创板 688/689 默认放行：200 股门槛与 1 股递增边界
+    assert risk.board("302132") == "chinext"
+    q_cy, why_cy = risk.check(risk.Proposal("302132", "buy", 50.0, 48.0, 54.0, "中航成飞"), acct(), "d")
+    assert why_cy == "APPROVED" and q_cy == 200
+    # 0.5% * 100000 / 2.5 = 200 股 -> 正好 200 股通过（无需 monkeypatch，默认 ALLOW_STAR=True）
     q, why = risk.check(risk.Proposal("688981", "buy", 50.0, 47.5, 55.0), acct(), "d")
     assert why == "APPROVED" and q == 200
+    # 0.5% * 100000 / 2.25 = 222.2 -> 科创板 222 股（1 股递增，而非整百 200）
+    q2, why2 = risk.check(risk.Proposal("689009", "buy", 50.0, 47.75, 55.0), acct(), "d")
+    assert why2 == "APPROVED" and q2 == 222
     # 0.5% * 100000 / 2.6 = 192.3 -> 低于 200 股被拒
     q, why = risk.check(risk.Proposal("688981", "buy", 50.0, 47.4, 55.0), acct(), "d")
     assert q == 0 and "lot" in why
@@ -409,6 +426,65 @@ def test_fetch_one_schema_empty_factor_and_universe_merge(tmp_path, monkeypatch)
     cur_hs300 = pd.DataFrame([{"code": "600519", "name": "茅台", "source": "hs300"}])
     merged = dfetch.merge_universe(cur_hs300, u_path, "hs300")
     assert set(merged["code"]) == {"600519", "000002"}
+
+
+def test_load_panel_board_filter_and_bench_select(tmp_path):
+    pd.DataFrame({"trade_date": ["2024-01-02", "2024-01-03"]}).to_csv(tmp_path / "calendar.csv", index=False)
+    pd.DataFrame({"date": ["2024-01-02", "2024-01-03"], "close": [3500.0, 3550.0]}).to_csv(tmp_path / "bench_000300.csv", index=False)
+    pd.DataFrame({"date": ["2024-01-02", "2024-01-03"], "close": [2100.0, 2150.0]}).to_csv(tmp_path / "bench_399006.csv", index=False)
+    pd.DataFrame({"date": ["2024-01-02", "2024-01-03"], "close": [950.0, 980.0]}).to_csv(tmp_path / "bench_000688.csv", index=False)
+    for code in ("600519", "302132", "688981"):
+        _write_csv(tmp_path, code, [
+            {"date": "2024-01-02", "open": 10.0, "high": 10.5, "low": 9.9, "close": 10.2, "volume": 1000, "amount": 1e5, "turnover": 0.01, "hfq_factor": 1.0},
+            {"date": "2024-01-03", "open": 10.2, "high": 10.6, "low": 10.0, "close": 10.4, "volume": 1200, "amount": 1.2e5, "turnover": 0.01, "hfq_factor": 1.0},
+        ])
+    p_cy = engine.load_panel(start="2024-01-01", data_dir=tmp_path, boards=["chinext"], bench_code="399006")
+    assert list(p_cy["close"].columns) == ["302132"]
+    assert p_cy["bench_code"] == "399006"
+    assert p_cy["bench"].iloc[-1] == pytest.approx(2150.0)
+
+    p_star = engine.load_panel(start="2024-01-01", data_dir=tmp_path, boards=["star"], bench_code="000688")
+    assert list(p_star["close"].columns) == ["688981"]
+    assert p_star["bench"].iloc[-1] == pytest.approx(980.0)
+
+
+def test_tencent_index_quotes_avoids_000688_collision(monkeypatch):
+    import requests
+    from desk import jobs
+
+    class FakeResp:
+        encoding = "gbk"
+        text = (
+            'v_sh000300="1~沪深300~000300~3991.33~4000.00~3995.00";'
+            'v_sz399006="1~创业板指~399006~2329.16~2300.00~2310.00";'
+            'v_sz000688="1~盛达资源~000688~15.00~14.80~14.90";'
+            'v_sh000688="1~科创50~000688~1343.80~1330.00~1335.00";'
+        )
+
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: FakeResp())
+    out = jobs.tencent_index_quotes()
+    assert out["csi300"]["price"] == pytest.approx(3991.33)
+    assert out["chinext"]["price"] == pytest.approx(2329.16)
+    assert out["star50"]["name"] == "科创50"
+    assert out["star50"]["price"] == pytest.approx(1343.80)
+
+
+def test_dashboard_renders_boards_indices_and_permissions():
+    from desk import dashboard
+
+    html_out = dashboard.render({
+        "indices": {
+            "csi300": {"code": "000300", "name": "沪深300", "price": 3991.33, "chg_pct": -0.0022},
+            "chinext": {"code": "399006", "name": "创业板指", "price": 2329.16, "chg_pct": 0.0127},
+            "star50": {"code": "000688", "name": "科创50", "price": 1343.80, "chg_pct": 0.0104},
+        },
+        "positions": [{"code": "302132", "name": "中航成飞", "board": "chinext", "board_label": "创业板", "qty": 200}],
+        "proposals": [{"code": "688981", "name": "中芯国际", "board": "star", "board_label": "科创板", "side": "buy", "qty": 200, "decision": "APPROVED", "reason": "APPROVED"}],
+        "data_health": {"board_counts": {"main": 3404, "chinext": 1454, "star": 623}},
+        "risk_limits": {"ALLOW_CHINEXT": True, "ALLOW_STAR": True, "ALLOW_BSE": False, "ALLOW_ST": False},
+    })
+    for expected in ("创业板指", "科创50", "2,329.16", "1,343.80", "创业板", "科创板", "3,404", "1,454", "623", "创业板 开", "科创板 开", "北交所 关"):
+        assert expected in html_out
 
 
 

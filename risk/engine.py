@@ -19,7 +19,8 @@ MAX_POSITIONS = 8
 MIN_REWARD = 1.5           # 目标距离必须 >= 1.5 倍止损距离
 MAX_DRAWDOWN_HALT = 0.10   # 纸面账户从高点回撤 10%：暂停开仓
 FEE_BUFFER = 0.002         # 预留手续费+滑点的现金缓冲
-ALLOW_STAR = False         # 科创板(688)需要单独开通权限，默认禁止
+ALLOW_CHINEXT = True       # 创业板(300/301/302)默认启用（实盘须已在券商开通创业板权限）
+ALLOW_STAR = True          # 科创板(688/689)默认启用（200 股起、1 股递增；实盘须已在券商开通科创板权限）
 ALLOW_BSE = False          # 北交所默认禁止
 ALLOW_ST = False           # ST / *ST 默认禁止
 
@@ -46,9 +47,9 @@ class Account:
 
 
 def board(code: str) -> str:
-    if code.startswith("688") or code.startswith("689"):
+    if code.startswith(("688", "689")):
         return "star"
-    if code.startswith(("300", "301")):
+    if code.startswith("30"):
         return "chinext"
     if code.startswith(("60", "00")):
         return "main"
@@ -59,10 +60,14 @@ def board(code: str) -> str:
 
 def limit_pct(code: str, name: str = "") -> float:
     """当前规则下的涨跌停幅度。"""
+    b = board(code)
+    if b in ("star", "chinext"):
+        return 0.20
+    if b == "bse":
+        return 0.30
     if "ST" in name.upper():
         return 0.05
-    b = board(code)
-    return {"main": 0.10, "chinext": 0.20, "star": 0.20, "bse": 0.30}.get(b, 0.10)
+    return 0.10
 
 
 def round_lot(code: str, qty: float) -> int:
@@ -95,8 +100,10 @@ def check(p: Proposal, acct: Account, today: str, prev_close: float | None = Non
     b = board(p.code)
     if b == "unknown":
         return 0, "REJECT: unknown board"
+    if b == "chinext" and not ALLOW_CHINEXT:
+        return 0, "REJECT: ChiNext (300/301/302) not enabled"
     if b == "star" and not ALLOW_STAR:
-        return 0, "REJECT: STAR market (688) not enabled"
+        return 0, "REJECT: STAR market (688/689) not enabled"
     if b == "bse" and not ALLOW_BSE:
         return 0, "REJECT: Beijing Stock Exchange not enabled"
     if "ST" in p.name.upper() and not ALLOW_ST:
@@ -147,14 +154,16 @@ def _demo():
         Proposal("600519", "buy", 1500.0, 1450.0, 1600.0, "贵州茅台"),
         Proposal("000001", "buy", 11.00, 10.60, 11.70, "平安银行"),
         Proposal("000001", "buy", 11.00, 10.60, 11.30, "平安银行"),
-        Proposal("300750", "buy", 200.0, 190.0, 220.0, "宁德时代"),
-        Proposal("688981", "buy", 90.0, 85.0, 100.0, "中芯国际"),
+        Proposal("300750", "buy", 200.0, 195.0, 210.0, "宁德时代"),
+        Proposal("302132", "buy", 50.0, 48.0, 54.0, "中航成飞"),
+        Proposal("688981", "buy", 50.0, 47.5, 55.0, "中芯国际(达200股)"),
+        Proposal("688981", "buy", 90.0, 85.0, 100.0, "中芯国际(不足200股)"),
         Proposal("600001", "buy", 5.0, 4.8, 5.5, "*ST示例"),
         Proposal("601318", "sell", 50.0, 52.0, 45.0, "中国平安"),
     ]
     for p in cases:
         qty, why = check(p, acct, today)
-        print(f"{p.code} {p.name:<6} {p.side:<4} entry={p.entry:<8} stop={p.stop:<8} target={p.target:<8} -> {qty:>6} 股  {why}")
+        print(f"{p.code} {p.name:<14} {p.side:<4} entry={p.entry:<8} stop={p.stop:<8} target={p.target:<8} -> {qty:>6} 股  {why}")
 
 
 if __name__ == "__main__":

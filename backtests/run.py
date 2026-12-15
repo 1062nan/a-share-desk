@@ -59,8 +59,9 @@ def lookahead_check(mod, params, panel, split) -> dict:
     return {"max_abs_diff": diff, "ok": diff < 1e-9}
 
 
-def verdict(full: dict, ins: dict, oos: dict, look: dict, survivorship: str) -> tuple[str, list]:
+def verdict(full: dict, ins: dict, oos: dict, look: dict, survivorship: str, bench_code: str = "000300") -> tuple[str, list]:
     why = []
+    bench_label = "CSI300" if bench_code == "000300" else bench_code
     if not look["ok"]:
         why.append("lookahead suspected (signals change when future data is removed)")
     if (full.get("tstat_daily_excess") or 0) <= BAR_T:
@@ -68,7 +69,7 @@ def verdict(full: dict, ins: dict, oos: dict, look: dict, survivorship: str) -> 
     if (full.get("trades") or 0) < BAR_TRADES:
         why.append(f"trades {full.get('trades')} < {BAR_TRADES}")
     if (oos.get("excess_ann") or 0) <= 0:
-        why.append(f"out-of-sample excess vs CSI300 {oos.get('excess_ann')} <= 0")
+        why.append(f"out-of-sample excess vs {bench_label} {oos.get('excess_ann')} <= 0")
     if ins.get("sharpe") and oos.get("sharpe") is not None and oos["sharpe"] < 0.5 * ins["sharpe"]:
         why.append(f"OOS sharpe {oos['sharpe']} < half of IS sharpe {ins['sharpe']}")
     if "biased" in survivorship:
@@ -76,10 +77,11 @@ def verdict(full: dict, ins: dict, oos: dict, look: dict, survivorship: str) -> 
     return ("PASS-TO-VERIFIER" if not why else "NOT AN EDGE"), why
 
 
-def run_one(name: str, phase: str, panel: dict, manifest: dict) -> dict:
+def run_one(name: str, phase: str, panel: dict, manifest: dict, boards=None) -> dict:
     mod, params, pfile = load_strategy(name)
     cfg = load_config(panel["close"].index)
     split = cfg["split"]
+    bench_code = panel.get("bench_code", "000300")
     out_dir = RESULTS / name
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
@@ -102,8 +104,8 @@ def run_one(name: str, phase: str, panel: dict, manifest: dict) -> dict:
         params["n_tried"] = params.get("n_tried", 0) + len(combos)
         params["tuned_on"] = f"< {split}"
         pfile.write_text(json.dumps(params, ensure_ascii=False, indent=1))
-        rep = {"strategy": name, "phase": "tune", "split": split, "n_tried_this_run": len(combos),
-               "n_tried_total": params["n_tried"], "best": best, "grid": rows}
+        rep = {"strategy": name, "phase": "tune", "split": split, "boards": boards or "all", "bench_code": bench_code,
+               "n_tried_this_run": len(combos), "n_tried_total": params["n_tried"], "best": best, "grid": rows}
         (out_dir / "tune.json").write_text(json.dumps(rep, ensure_ascii=False, indent=1))
         print(f"{name}: tried {len(combos)} combos on data < {split}; best {best['params']} -> params.json")
         return rep
@@ -117,13 +119,14 @@ def run_one(name: str, phase: str, panel: dict, manifest: dict) -> dict:
     log_f = out_dir / "final_log.json"
     log = json.loads(log_f.read_text()) if log_f.exists() else []
     monitor = phase == "monitor"   # 夜间监控：参数冻结，不选参，不计入 final 次数
-    v, why = verdict(full, ins, oos, look, manifest.get("survivorship_note", ""))
+    v, why = verdict(full, ins, oos, look, manifest.get("survivorship_note", ""), bench_code=bench_code)
     rep = {
         "strategy": name, "phase": "final", "run_at": pd.Timestamp.now(tz="Asia/Shanghai").isoformat(),
         "command": f"uv run python backtests/run.py {name} --phase final",
         "rule": (ROOT / "strategies" / name / "README.md").read_text().splitlines()[0] if (ROOT / "strategies" / name / "README.md").exists() else "",
         "params": p, "n_tried_total": params.get("n_tried", 0), "final_runs_before": len(log),
-        "split": split, "universe": manifest.get("universe"), "survivorship": manifest.get("survivorship_note"),
+        "split": split, "universe": manifest.get("universe"), "boards": boards or "all", "bench_code": bench_code,
+        "survivorship": manifest.get("survivorship_note"),
         "lookahead_check": look, "full": full, "in_sample": ins, "out_of_sample": oos,
         "verdict": v, "reasons": why, "seconds": round(time.time() - t0, 1),
         "equity_curve": {"dates": list(res.equity.index[::5]), "equity": [round(x, 2) for x in res.equity.values[::5]],
@@ -194,15 +197,20 @@ def main():
     ap.add_argument("strategy", nargs="?")
     ap.add_argument("--phase", choices=["tune", "final", "monitor", "verify"], default="final")
     ap.add_argument("--all", action="store_true")
+    ap.add_argument("--boards", default="", help="逗号分隔板块过滤，如 chinext,star 或 main,chinext,star")
+    ap.add_argument("--bench", default="000300", choices=["000300", "000905", "399006", "000688"])
     a = ap.parse_args()
+    boards = [b.strip() for b in a.boards.split(",") if b.strip()] or None
     manifest_f = engine.DATA / "manifest.json"
     manifest = json.loads(manifest_f.read_text()) if manifest_f.exists() else {}
-    panel = engine.load_panel(start="2015-01-01")
+    panel = engine.load_panel(start="2015-01-01", boards=boards, bench_code=a.bench)
     names = sorted(p.parent.name for p in (ROOT / "strategies").glob("*/strategy.py")) if a.all else [a.strategy]
-    reps = [run_one(n, a.phase, panel, manifest) for n in names]
+    reps = [run_one(n, a.phase, panel, manifest, boards=boards) for n in names]
     if a.all and a.phase in ("final", "monitor"):
-        summary = [{"strategy": r["strategy"], "trades": r["full"].get("trades"), "t": r["full"].get("tstat_daily_excess"),
-                    "oos_excess": r["out_of_sample"].get("excess_ann"), "verdict": r["verdict"], "reasons": r["reasons"]} for r in reps]
+        summary = [{"strategy": r["strategy"], "boards": r.get("boards"), "bench_code": r.get("bench_code"),
+                    "trades": r["full"].get("trades"), "t": r["full"].get("tstat_daily_excess"),
+                    "oos_excess": r["out_of_sample"].get("excess_ann"), "verdict": r["verdict"], "reasons": r["reasons"]}
+                   for r in reps]
         (RESULTS / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1))
 
 

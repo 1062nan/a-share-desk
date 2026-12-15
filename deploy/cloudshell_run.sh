@@ -19,9 +19,10 @@ echo "[2/5] 同步 Python 3.12 依赖 ..."
 uv python install 3.12 >/dev/null 2>&1 || true
 uv sync --frozen --no-dev
 
+UNIVERSE="${UNIVERSE:-core}"
 if [[ ! -f data/manifest.json || "${REFRESH_DATA:-0}" == "1" ]]; then
-  echo "[3/5] 首次拉取沪深300日线历史数据（约 5 分钟）..."
-  uv run python data/fetch.py --universe hs300 --start 2015-01-01 --workers 4
+  echo "[3/5] 首次拉取核心池日线数据（universe=${UNIVERSE}，覆盖主板+创业板+科创板，约 5 分钟；全市场可设 UNIVERSE=all）..."
+  uv run python data/fetch.py --universe "$UNIVERSE" --start 2015-01-01 --workers 4
 else
   echo "[3/5] 复用已有 data/manifest.json（如需重拉可设 REFRESH_DATA=1）"
 fi

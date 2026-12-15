@@ -181,6 +181,33 @@ def _metric_row(label: str, m: dict[str, Any]) -> str:
     )
 
 
+def _board_tag(row: dict[str, Any]) -> str:
+    code = str(row.get("code") or "")
+    b = row.get("board")
+    if not b:
+        if code.startswith(("688", "689")):
+            b = "star"
+        elif code.startswith("30"):
+            b = "chinext"
+        elif code.startswith(("60", "00")):
+            b = "main"
+        elif code.startswith(("4", "8", "92")):
+            b = "bse"
+        else:
+            b = "unknown"
+    lbl = row.get("board_label") or {"main": "主板", "chinext": "创业板", "star": "科创板", "bse": "北交所"}.get(b, "—")
+    cls = {"chinext": "tag-chinext", "star": "tag-star", "bse": "tag-warn"}.get(b, "tag-muted")
+    return f"<span class='tag {cls}'>{_esc(lbl)}</span>"
+
+
+def _perm_badge(label: str, val: Any) -> str:
+    if val is True:
+        return f"<span class='tag tag-ok'>{label} 开</span>"
+    if val is False:
+        return f"<span class='tag tag-muted'>{label} 关</span>"
+    return ""
+
+
 def render(desk: dict) -> str:
     d = _dict(desk)
     trade_date = d.get("trade_date")
@@ -191,6 +218,7 @@ def render(desk: dict) -> str:
     eq_hist = [e for e in _list(d.get("equity_history")) if isinstance(e, dict)]
     strategies = [s for s in _list(d.get("strategies")) if isinstance(s, dict)]
     dh, watch = _dict(d.get("data_health")), _dict(d.get("watch"))
+    indices = _dict(d.get("indices")) or _dict(watch.get("indices"))
     limits, ladder = _dict(d.get("risk_limits")), _dict(d.get("ladder"))
 
     mode_raw = str(d.get("mode") or "paper").upper()
@@ -202,6 +230,22 @@ def render(desk: dict) -> str:
     if halt.get("halted"):
         reasons = "；".join(_esc(r) for r in _list(halt.get("reasons")) if r) or "未提供原因"
         banners.append(f'<div class="banner danger">⛔ 交易熔断暂停：{reasons}</div>')
+
+    idx_specs = [("csi300", "沪深300", "000300"), ("chinext", "创业板指", "399006"), ("star50", "科创50", "000688")]
+    idx_items = []
+    for key, label, fallback_code in idx_specs:
+        it = _dict(indices.get(key))
+        px = it.get("price") if it else watch.get(key)
+        chg = it.get("chg_pct") if it else None
+        cls = _pnl_cls(chg)
+        chg_str = f" {_fmt_pct(chg, True)}" if chg is not None else ""
+        idx_items.append(
+            f"<div class='idx-item'>"
+            f"<span class='idx-name'>{_esc(it.get('name') or label)} <span class='mono muted'>{_esc(it.get('code') or fallback_code)}</span></span>"
+            f"<span class='idx-val {cls}'>{_fmt_price(px)}<span class='idx-chg'>{chg_str}</span></span>"
+            f"</div>"
+        )
+    idx_html = f"<section class='idx-bar'>{''.join(idx_items)}</section>"
 
     pos_count = acc.get("positions_count") if acc.get("positions_count") is not None else (len(positions) if positions else None)
     cards = [
@@ -223,6 +267,7 @@ def render(desk: dict) -> str:
     pos_rows = [
         f"<tr><td class='mono'>{_esc(p.get('code'))}</td>"
         f"<td>{_esc(p.get('name'))}{' <span class=\"tag tag-warn\">T+1 锁定</span>' if (trade_date and p.get('buy_date') == trade_date) else ''}</td>"
+        f"<td>{_board_tag(p)}</td>"
         f"<td class='num'>{_fmt_int(p.get('qty'))}</td><td class='num'>{_fmt_price(p.get('avg_cost'))}</td>"
         f"<td class='num'>{_fmt_price(p.get('last'))}</td><td class='num'>{_fmt_money(p.get('value'))}</td>"
         f"<td class='num {_pnl_cls(p.get('pnl'))}'>{_fmt_money(p.get('pnl'), True)}</td>"
@@ -231,19 +276,19 @@ def render(desk: dict) -> str:
         f"<td class='mono'>{_esc(p.get('buy_date'))}</td></tr>"
         for p in positions
     ]
-    pos_body = "".join(pos_rows) or '<tr><td colspan="11" class="empty">暂无持仓</td></tr>'
+    pos_body = "".join(pos_rows) or '<tr><td colspan="12" class="empty">暂无持仓</td></tr>'
 
     prop_rows = []
     for pr in proposals:
         dec = str(pr.get("decision") or "").upper()
         dec_cls = "tag-ok" if dec == "APPROVED" else ("tag-bad" if dec == "REJECTED" else "tag-muted")
         prop_rows.append(
-            f"<tr><td class='mono'>{_esc(pr.get('code'))}</td><td>{_esc(pr.get('name'))}</td><td>{_esc(pr.get('side'))}</td>"
+            f"<tr><td class='mono'>{_esc(pr.get('code'))}</td><td>{_esc(pr.get('name'))}</td><td>{_board_tag(pr)}</td><td>{_esc(pr.get('side'))}</td>"
             f"<td class='num'>{_fmt_price(pr.get('entry'))}</td><td class='num'>{_fmt_price(pr.get('stop'))}</td>"
             f"<td class='num'>{_fmt_price(pr.get('target'))}</td><td class='num'>{_fmt_int(pr.get('qty'))}</td>"
             f"<td><span class='tag {dec_cls}'>{_esc(dec or '—')}</span></td><td class='muted'>{_esc(pr.get('reason'))}</td></tr>"
         )
-    prop_body = "".join(prop_rows) or '<tr><td colspan="9" class="empty">暂无次日交易提议</td></tr>'
+    prop_body = "".join(prop_rows) or '<tr><td colspan="10" class="empty">暂无次日交易提议</td></tr>'
 
     fill_rows = [
         f"<tr><td class='mono'>{_esc(fl.get('date'))}</td><td class='mono'>{_esc(fl.get('code'))}</td>"
@@ -279,9 +324,15 @@ def render(desk: dict) -> str:
 
     q_ok = watch.get("quote_source_ok")
     q_badge = '<span class="tag tag-ok">正常</span>' if q_ok is True else ('<span class="tag tag-bad">异常</span>' if q_ok is False else '<span class="tag tag-muted">—</span>')
+    bc = _dict(dh.get("board_counts"))
+    bc_text = (
+        f"主板 {_fmt_int(bc.get('main'))} · 创业板 {_fmt_int(bc.get('chinext'))} · 科创板 {_fmt_int(bc.get('star'))}"
+        if bc else "—"
+    )
     dh_items = [
         ("抓取时间", _esc(dh.get("fetched_at"))),
         ("股票池", _esc(dh.get("universe"))),
+        ("板块覆盖", bc_text),
         ("代码数 / 正常 / 错误", f"{_fmt_int(dh.get('codes'))} / {_fmt_int(dh.get('ok'))} / {_fmt_int(dh.get('errors'))}"),
         ("缺失交易日 / 缺口股", f"{_fmt_int(dh.get('missing_days_total'))} / {_fmt_int(dh.get('stocks_with_gaps'))}"),
         ("幸存者偏差说明", _esc(dh.get("survivorship_note"))),
@@ -291,7 +342,17 @@ def render(desk: dict) -> str:
     ]
     dh_html = "".join(f"<div class='kv'><span class='muted'>{k}</span><span>{v}</span></div>" for k, v in dh_items)
 
+    perm_badges = " ".join(
+        x for x in (
+            _perm_badge("创业板", limits.get("ALLOW_CHINEXT")),
+            _perm_badge("科创板", limits.get("ALLOW_STAR")),
+            _perm_badge("北交所", limits.get("ALLOW_BSE")),
+            _perm_badge("ST", limits.get("ALLOW_ST")),
+        )
+        if x
+    ) or "—"
     lim_items = [
+        ("板块权限", perm_badges),
         ("单笔风险 RISK_PER_TRADE", _fmt_pct(limits.get("RISK_PER_TRADE"))),
         ("最大总敞口 MAX_EXPOSURE", _fmt_pct(limits.get("MAX_EXPOSURE"))),
         ("单票上限 MAX_SINGLE_NAME", _fmt_pct(limits.get("MAX_SINGLE_NAME"))),
@@ -331,6 +392,11 @@ h2 {{ margin:0 0 10px; font-size:14px; font-weight:600; color:#cfd8e6; display:f
 .banner {{ padding:10px 14px; border-radius:6px; font-weight:600; font-size:13px; border:1px solid; }}
 .banner.warn {{ background:rgba(245,166,35,.13); border-color:rgba(245,166,35,.55); color:#ffd166; }}
 .banner.danger {{ background:rgba(229,72,77,.15); border-color:rgba(229,72,77,.6); color:#ff8589; }}
+.idx-bar {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; }}
+.idx-item {{ background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px 14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }}
+.idx-name {{ color:#cfd8e6; font-size:12px; font-weight:600; }}
+.idx-val {{ font-size:15px; font-weight:700; font-variant-numeric:tabular-nums; }}
+.idx-chg {{ font-size:12px; font-weight:600; }}
 .cards {{ display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:10px; }}
 .card {{ background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:12px; }}
 .card-k {{ color:var(--muted); font-size:12px; }}
@@ -350,6 +416,8 @@ th {{ color:var(--muted); font-weight:500; background:var(--panel2); }}
 .tag-ok {{ background:rgba(48,164,108,.16); color:#5cd494; border-color:rgba(48,164,108,.4); }}
 .tag-bad {{ background:rgba(229,72,77,.16); color:#ff7b7f; border-color:rgba(229,72,77,.45); }}
 .tag-warn {{ background:rgba(245,166,35,.16); color:#f7b955; border-color:rgba(245,166,35,.45); }}
+.tag-chinext {{ background:rgba(91,141,239,.16); color:#8ab4f8; border-color:rgba(91,141,239,.45); }}
+.tag-star {{ background:rgba(168,85,247,.16); color:#d8b4fe; border-color:rgba(168,85,247,.45); }}
 .tag-muted {{ background:rgba(139,149,167,.14); color:#a6b0c3; border-color:rgba(139,149,167,.3); }}
 .chart-svg {{ width:100%; height:auto; display:block; background:#0f141c; border-radius:6px; border:1px solid var(--border); }}
 .strat-card {{ background:var(--panel2); border:1px solid var(--border); border-radius:6px; padding:12px; margin-top:10px; }}
@@ -366,7 +434,7 @@ th {{ color:var(--muted); font-weight:500; background:var(--panel2); }}
 .rung-n {{ font-size:11px; opacity:.85; }} .rung-t {{ font-size:12px; font-weight:600; margin-top:3px; }}
 footer {{ text-align:center; color:var(--muted); font-size:12px; padding:8px 4px 16px; }}
 @media (max-width:1024px) {{ .cards {{ grid-template-columns:repeat(3,1fr); }} .strat-grid, .two-col {{ grid-template-columns:1fr; }} }}
-@media (max-width:600px) {{ .cards {{ grid-template-columns:repeat(2,1fr); }} .ladder {{ grid-template-columns:1fr; }} }}
+@media (max-width:600px) {{ .cards {{ grid-template-columns:repeat(2,1fr); }} .idx-bar, .ladder {{ grid-template-columns:1fr; }} }}
 </style>
 </head>
 <body>
@@ -381,16 +449,17 @@ footer {{ text-align:center; color:var(--muted); font-size:12px; padding:8px 4px
     </div>
   </header>
   {"".join(banners)}
+  {idx_html}
   <section class="cards">{cards_html}</section>
   <section class="panel"><h2>净值曲线对比（归一化）</h2>{eq_svg}</section>
   <section class="panel"><h2>当前持仓</h2><div class="tbl-wrap"><table><thead><tr>
-    <th>代码</th><th>名称</th><th class="num">数量</th><th class="num">成本</th><th class="num">现价</th>
+    <th>代码</th><th>名称</th><th>板块</th><th class="num">数量</th><th class="num">成本</th><th class="num">现价</th>
     <th class="num">市值</th><th class="num">盈亏</th><th class="num">盈亏%</th>
     <th class="num">止损</th><th class="num">目标</th><th>买入日</th>
   </tr></thead><tbody>{pos_body}</tbody></table></div></section>
   <section class="panel"><h2>次日交易提议 <span class="muted small">提议由策略代码生成，股数仅由 risk/engine.py 决定</span></h2>
     <div class="tbl-wrap"><table><thead><tr>
-      <th>代码</th><th>名称</th><th>方向</th><th class="num">入场</th><th class="num">止损</th>
+      <th>代码</th><th>名称</th><th>板块</th><th>方向</th><th class="num">入场</th><th class="num">止损</th>
       <th class="num">目标</th><th class="num">股数</th><th>风控裁决</th><th>原因</th>
     </tr></thead><tbody>{prop_body}</tbody></table></div></section>
   <section class="panel"><h2>近期成交记录</h2><div class="tbl-wrap"><table><thead><tr>

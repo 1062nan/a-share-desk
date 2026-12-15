@@ -22,13 +22,24 @@ DATA = Path(os.environ.get("DESK_DATA", Path(__file__).resolve().parents[1] / "d
 MIN_LISTED_BARS = 120
 
 
-def load_panel(codes=None, start="2015-01-01", end=None, data_dir: Path | None = None) -> dict:
+def load_panel(
+    codes=None,
+    start="2015-01-01",
+    end=None,
+    data_dir: Path | None = None,
+    boards=None,
+    bench_code: str = "000300",
+) -> dict:
     d = Path(data_dir or DATA)
     cal = pd.read_csv(d / "calendar.csv", dtype=str)["trade_date"]
     files = sorted((d / "daily").glob("*.csv"))
     if codes is not None:
         codes = set(codes)
         files = [f for f in files if f.stem in codes]
+    if boards is not None:
+        board_set = {str(b).strip() for b in boards if str(b).strip()}
+        if board_set:
+            files = [f for f in files if ashare.board(f.stem) in board_set]
     frames = {}
     for f in files:
         x = pd.read_csv(f, dtype={"date": str})
@@ -56,8 +67,12 @@ def load_panel(codes=None, start="2015-01-01", end=None, data_dir: Path | None =
     panel["eligible"] = hb & (hb.cumsum() >= MIN_LISTED_BARS)
     # 退市判定所需：每只股票最后一根 K 线的位置
     panel["_last_bar_pos"] = {c: (np.where(hb[c].values)[0].max() if hb[c].any() else -1) for c in hb.columns}
-    bench = pd.read_csv(d / "bench_000300.csv", dtype={"date": str}).set_index("date")["close"]
+    bench_f = d / f"bench_{bench_code}.csv"
+    if not bench_f.exists():
+        bench_f = d / "bench_000300.csv"
+    bench = pd.read_csv(bench_f, dtype={"date": str}).set_index("date")["close"]
     panel["bench"] = bench.reindex(dates).ffill()
+    panel["bench_code"] = bench_code
     return panel
 
 

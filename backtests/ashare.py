@@ -17,16 +17,29 @@ CHINEXT_REFORM = "2020-08-24"  # 创业板注册制，涨跌幅 10% -> 20%
 PARTICIPATION = 0.05          # 单笔成交额不超过当日成交额的 5%
 
 
+BOARD_LABELS = {
+    "main": "主板",
+    "chinext": "创业板",
+    "star": "科创板",
+    "bse": "北交所",
+    "unknown": "未知",
+}
+
+
 def board(code: str) -> str:
     if code.startswith(("688", "689")):
         return "star"
-    if code.startswith(("300", "301")):
+    if code.startswith("30"):
         return "chinext"
     if code.startswith(("60", "00")):
         return "main"
     if code.startswith(("4", "8", "92")):
         return "bse"
     return "unknown"
+
+
+def board_label(code: str) -> str:
+    return BOARD_LABELS.get(board(code), "未知")
 
 
 def exchange_prefix(code: str) -> str:
@@ -38,15 +51,15 @@ def exchange_prefix(code: str) -> str:
 
 
 def limit_pct(code: str, date: str, is_st: bool = False) -> float:
-    if is_st:
-        return 0.05
     b = board(code)
     if b == "star":
         return 0.20
     if b == "chinext":
-        return 0.20 if date >= CHINEXT_REFORM else 0.10
+        return 0.20 if date >= CHINEXT_REFORM else (0.05 if is_st else 0.10)
     if b == "bse":
         return 0.30
+    if is_st:
+        return 0.05
     return 0.10
 
 
