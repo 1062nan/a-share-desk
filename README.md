@@ -119,10 +119,12 @@ uv run python -m desk.jobs watch --force
 
 ```bash
 bash deploy/cloudshell_run.sh
-# 若需拉取沪深全市场（含所有上市+退市主力/创业/科创板）：UNIVERSE=all bash deploy/cloudshell_run.sh
+# 若在 paper/state/my_desk.json 中配置了个人自选与持仓，脚本会自动进入个人模式（~5-15秒仅拉关注个股），
+# 直接输出次日操作指导并在 8080 端口首页展示个人风控看板；每日收盘/盘前刷新行情：REFRESH_DATA=1 bash deploy/cloudshell_run.sh
+# 若需拉取沪深全市场研究池：UNIVERSE=all MODE=paper bash deploy/cloudshell_run.sh
 ```
 
-脚本会自动安装 `uv`、复用或拉取核心池行情（`core` 覆盖主板+创业板+科创板）、依次跑完 `night -> premarket -> watch`，并在 `8080` 端口启动只读看板；点击 Cloud Shell 右上角 **Web Preview → Preview on port 8080** 即可查看实时看板。
+脚本会自动安装 `uv`、识别当前模式（有 `paper/state/my_desk.json` 自动只拉个股跑 `desk.personal`，否则拉 `core` 池跑 `desk.jobs`），并在 `8080` 端口启动只读看板；点击 Cloud Shell 右上角 **Web Preview → Preview on port 8080** 即可查看。
 
 ### 方式 B：Google Cloud Run + Cloud Scheduler 全天候托管（合上电脑也自动跑）
 
@@ -172,11 +174,12 @@ chmod a-w risk/engine.py risk/limits.md
 如果你只做少数重点板块与几只持仓股、全部人工下单，不需要开启全市场纸面流水线或任何券商接口：
 
 1. 将匿名模板 [`desk/my_desk.example.json`](desk/my_desk.example.json) 复制到已被 `.gitignore` 永久排除的私有路径 `paper/state/my_desk.json`，填入你的关注板块、持仓代码/成本/股数与可用现金。
-2. 运行诊断生成实时风险报告、15% 回撤硬地板、2×ATR 止损位与同板块高相关冗余对：
+2. 运行诊断生成实时风险报告、次日操作指导清单（`reports/my_action_plan.md`）、15% 回撤硬地板、2×ATR 止损位与同板块高相关冗余对：
    ```bash
    uv run python -m desk.personal
    # 试算单笔新开仓建议股数（仅输出给人工参考）
    uv run python -m desk.personal --size 300394 143.8 125.0 175.0
    ```
-3. 启动 [`desk/serve.py`](desk/serve.py) 后访问 `/my` 查看本地生成的个人专属看板（`reports/my_desk.json` 与 `reports/my_dashboard.html` 同属 `.gitignore` 忽略范围，绝不会随代码推送到公开仓库）。
+3. 在 Cloud Shell 中直接运行 `bash deploy/cloudshell_run.sh`（首次或需要更新收盘/盘前行情时加 `REFRESH_DATA=1`），会自动只拉取你配置的个股与四大基准指数，并在 `8080` 端口首页直接显示个人风控与次日操作清单（`/paper` 仍可查看通用纸面研究台）。
+
 

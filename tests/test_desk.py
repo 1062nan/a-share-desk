@@ -572,5 +572,82 @@ def test_personal_sizing_floor_cap_and_star_lot():
     assert q == 0 and "board lot" in why
 
 
+def test_valid_sell_qty_star_and_main_rules():
+    from desk.personal import valid_sell_qty
+
+    q_star_293, note_293 = valid_sell_qty("688347", 293, 0.5)
+    assert q_star_293 == 293 and "≥200" in note_293
+
+    q_star_500, _ = valid_sell_qty("688347", 500, 0.5)
+    assert q_star_500 == 250
+
+    q_star_100, _ = valid_sell_qty("688825", 100, 0.5)
+    assert q_star_100 == 100
+
+    q_main_1200, _ = valid_sell_qty("600118", 1200, 0.5)
+    assert q_main_1200 == 600
+
+
+def test_personal_next_day_plan_actions_and_after_preview(tmp_path):
+    from desk import personal
+
+    dates = pd.bdate_range("2026-01-01", periods=80).strftime("%Y-%m-%d")
+    pd.DataFrame({"trade_date": list(dates) + ["2026-04-23"]}).to_csv(tmp_path / "calendar.csv", index=False)
+    rng = np.random.default_rng(11)
+    base_ret = rng.normal(-0.002, 0.02, size=80)
+    p1 = 30.0 * np.cumprod(1.0 + base_ret)
+    p2 = 25.0 * np.cumprod(1.0 + base_ret + rng.normal(0.0, 0.001, size=80))
+    p3 = 40.0 * np.cumprod(1.0 + rng.normal(0.0, 0.02, size=80))
+    p4 = 20.0 * np.cumprod(1.0 + rng.normal(0.003, 0.015, size=80))
+    p5 = 18.0 * np.cumprod(1.0 + rng.normal(0.002, 0.015, size=80))
+    p6 = 50.0 * np.cumprod(1.0 + rng.normal(0.001, 0.02, size=80))
+
+    for code, closes in (("600001", p1), ("600002", p2), ("688001", p3), ("600003", p4), ("600004", p5), ("300001", p6)):
+        _write_csv(tmp_path, code, [
+            {
+                "date": d,
+                "open": round(float(c * 0.995), 2),
+                "high": round(float(c * 1.02), 2),
+                "low": round(float(c * 0.98), 2),
+                "close": round(float(c), 2),
+                "volume": 1e6,
+                "amount": 1e8,
+                "turnover": 0.02,
+                "hfq_factor": 1.0,
+            }
+            for d, c in zip(dates, closes)
+        ])
+
+    cfg = {
+        "cash": 50_000.0,
+        "limits": {"max_further_drawdown": 0.15, "target_max_positions": 4},
+        "holdings": [
+            {"code": "600001", "name": "航天甲", "sector": "航天", "cost": 35.0, "qty": 1000},
+            {"code": "600002", "name": "航天乙", "sector": "航天", "cost": 30.0, "qty": 1000},
+            {"code": "688001", "name": "芯片碎仓", "sector": "芯片", "cost": 45.0, "qty": 100},
+            {"code": "600003", "name": "新能源", "sector": "新能源", "cost": 18.0, "qty": 2000},
+            {"code": "600004", "name": "光电", "sector": "CPO", "cost": 16.0, "qty": 2000},
+        ],
+        "watchlist": [{"code": "300001", "name": "自选甲", "sector": "CPO"}],
+    }
+    rep = personal.analyze_personal(cfg, data_dir=tmp_path, live=False)
+    plan = rep["next_day_plan"]
+    assert plan["for_date"] == "2026-04-23"
+    by_code = {a["code"]: a for a in plan["actions"]}
+    assert by_code["688001"]["priority"] == 1 and by_code["688001"]["action"] == "清仓碎仓" and by_code["688001"]["suggested_qty"] == 100
+    assert any(a["priority"] == 2 and a["action"] == "减冗余退出" and a["suggested_qty"] > 0 for a in plan["actions"])
+    assert by_code["300001"]["priority"] == 4 and by_code["300001"]["action"] == "观望·暂不新开"
+
+    after = plan["after_priority_1_2"]
+    assert after["cash"] > rep["account"]["cash"]
+    assert after["total_2atr_stop_risk"] < rep["account"]["total_2atr_stop_risk"]
+    assert after["holdings_count"] < rep["account"]["holdings_count"]
+
+    md = personal.render_action_plan_md(rep)
+    assert "次日操作指导清单" in md and "2026-04-23" in md
+    html_out = personal.render_html(rep)
+    assert "次日操作指导清单" in html_out and "执行 P1+P2 后预演" in html_out
+
+
 
 

@@ -11,9 +11,11 @@ REPORTS = Path(os.environ.get("DESK_REPORTS", ROOT / "reports"))
 class H(SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/index.html"):
-            self.path = "/dashboard.html"
+            self.path = "/my_dashboard.html" if (REPORTS / "my_dashboard.html").exists() else "/dashboard.html"
         elif self.path in ("/my", "/my/", "/my.html"):
             self.path = "/my_dashboard.html"
+        elif self.path in ("/paper", "/paper/"):
+            self.path = "/dashboard.html"
         target = self.path.lstrip("/").split("?")[0]
         if not (REPORTS / target).exists():
             if self.path == "/dashboard.html":

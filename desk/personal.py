@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import html
 import json
 import math
@@ -174,7 +175,7 @@ def _load_stock_series(code: str, data_dir: Path, live_quote: dict[str, Any] | N
         trend_state = "弱势承压"
 
     stop_2atr = round(max(0.01, last - 2.0 * atr20), 2)
-    target_1_5r = round(last + 3.0 * atr20, 2)
+    target_1_5r = round(math.ceil((last + 1.5 * max(0.01, last - stop_2atr)) * 100.0 - 1e-9) / 100.0, 2)
 
     return {
         "last": round(last, 3),
@@ -419,10 +420,15 @@ def analyze_personal(cfg: dict[str, Any], data_dir: Path = DEFAULT_DATA, live: b
 
     tot_2atr = round(sum(r["risk_to_2atr"] for r in holding_rows), 2)
     tot_2atr_pct = round(tot_2atr / equity, 4) if equity > 0 else 0.0
+    as_of_dates = [r["as_of"] for r in holding_rows + watch_rows if r.get("as_of")]
+    as_of_date = max(as_of_dates) if as_of_dates else datetime.now(TZ).strftime("%Y-%m-%d")
+    nxt_date = next_trading_date(data_dir, as_of_date)
 
-    return {
+    rep: dict[str, Any] = {
         "title": cfg.get("title") or "聚焦板块与持仓风控盯盘台",
         "generated_at": datetime.now(TZ).isoformat(timespec="seconds"),
+        "as_of_date": as_of_date,
+        "next_trade_date": nxt_date,
         "mode": "live_quotes" if quote_ok else "csv_close",
         "indices": indices,
         "account": {
@@ -451,6 +457,356 @@ def analyze_personal(cfg: dict[str, Any], data_dir: Path = DEFAULT_DATA, live: b
         "watchlist": watch_rows,
         "redundant_pairs": redundant_pairs,
     }
+    rep["next_day_plan"] = build_next_day_plan(rep, limits, nxt_date)
+    return rep
+
+
+def next_trading_date(data_dir: Path, as_of: str) -> str:
+    cal_f = data_dir / "calendar.csv"
+    if cal_f.exists():
+        cal = pd.read_csv(cal_f, dtype=str)["trade_date"].dropna().tolist()
+        later = [d for d in cal if d > as_of]
+        if later:
+            return str(later[0])
+    try:
+        d = date.fromisoformat(as_of[:10]) + timedelta(days=1)
+    except ValueError:
+        d = datetime.now(TZ).date() + timedelta(days=1)
+    while d.weekday() >= 5:
+        d += timedelta(days=1)
+    return d.isoformat()
+
+
+def valid_sell_qty(code: str, held_qty: int, fraction: float = 1.0) -> tuple[int, str]:
+    """按 A 股卖出整手与科创板 200 股门槛计算合规卖出股数。"""
+    held_qty = int(held_qty)
+    if held_qty <= 0:
+        return 0, "无持仓"
+    if fraction >= 0.99:
+        return held_qty, "全部卖出"
+    if ashare.board(str(code).zfill(6)) == "star":
+        if held_qty < 200:
+            return held_qty, "科创板碎仓须一次性全部卖出"
+        if held_qty < 400:
+            return held_qty, "科创板单笔卖单须≥200股，无法拆半，建议一次性全卖"
+        q = max(200, int(held_qty * fraction))
+        if held_qty - q < 200:
+            q = held_qty - 200
+        return q, "科创板合规部分卖出（单笔≥200股且余仓≥200股）"
+    if held_qty < 200:
+        return held_qty, "不足两手，建议全部卖出"
+    q = max(100, int(math.floor(held_qty * fraction / 100.0)) * 100)
+    if q > held_qty:
+        q = held_qty
+    return q, f"按100股整手部分卖出（余 {held_qty - q:,} 股）"
+
+
+def _strength_score(row: dict[str, Any]) -> float:
+    trend_rank = {"趋势走强": 2.0, "反弹修复": 1.0, "弱势承压": 0.0}.get(str(row.get("trend_state", "")), 0.0)
+    vs_ma20 = float(row.get("vs_ma20_pct") or 0.0)
+    vol60 = float(row.get("vol60") or 0.0)
+    ret20 = float(row.get("ret_20d") or 0.0)
+    return trend_rank + 2.0 * vs_ma20 - 0.5 * vol60 + 0.5 * ret20
+
+
+def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: str) -> dict[str, Any]:
+    """纯代码确定性生成下一交易日操作指导建议、执行后效果预演与盘中应急预案。"""
+    acc = rep.get("account") or {}
+    holdings = rep.get("holdings") or []
+    watch = rep.get("watchlist") or []
+    pairs = rep.get("redundant_pairs") or []
+
+    holdings_by_code = {h["code"]: h for h in holdings}
+    weak_legs: dict[str, dict[str, Any]] = {}
+    keep_partners: set[str] = set()
+    for p in pairs:
+        if not p.get("both_held"):
+            continue
+        ca, cb = p["code_a"], p["code_b"]
+        ha, hb = holdings_by_code.get(ca), holdings_by_code.get(cb)
+        if not ha or not hb:
+            continue
+        sa = (_strength_score(ha), ha.get("weight_pct", 0.0), -ha.get("vol60", 0.0))
+        sb = (_strength_score(hb), hb.get("weight_pct", 0.0), -hb.get("vol60", 0.0))
+        weak_c, keep_h = (ca, hb) if sa < sb else (cb, ha)
+        weak_legs.setdefault(weak_c, {"code": keep_h["code"], "name": keep_h["name"], "corr": p["corr"]})
+        keep_partners.add(keep_h["code"])
+
+    sec_counts = Counter(h["sector"] for h in holdings)
+    floor_breached = bool(acc.get("floor_breached"))
+    open_cnt = len(holdings)
+    need_reduce = open_cnt > limits.target_max_positions
+    equity = float(acc.get("equity") or 0.0)
+    cash = float(acc.get("cash") or 0.0)
+    equity_floor = float(acc.get("equity_floor") or 0.0)
+
+    actions: list[dict[str, Any]] = []
+    for h in holdings:
+        code = h["code"]
+        qty = int(h["qty"])
+        last = float(h["last"])
+        ma20 = float(h["ma20"])
+        ma60 = float(h["ma60"])
+        low20 = float(h["low20"])
+        high20 = float(h["high20"])
+        stop_2atr = float(h["stop_2atr"])
+        target_1_5r = float(h["target_1_5r"])
+        odd_note = h.get("odd_lot_note") or ""
+        w_pct = float(h.get("weight_pct") or 0.0)
+        trend = h.get("trend_state") or ""
+        sector = h.get("sector") or ""
+
+        if odd_note or w_pct < 0.02:
+            sq, lnote = valid_sell_qty(code, qty, 1.0)
+            rebound = min(high20, ma60) if ma60 > last else high20
+            actions.append({
+                "priority": 1,
+                "code": code,
+                "name": h["name"],
+                "board_label": h["board_label"],
+                "sector": sector,
+                "side": "sell",
+                "action": "清仓碎仓",
+                "suggested_qty": sq,
+                "lot_note": lnote,
+                "trigger_zone": f"开盘现价 {last:.2f} 附近或反抽至 {rebound:.2f} 择机全清",
+                "stop_line": f"{stop_2atr:.2f} (2×ATR) / 20日低 {low20:.2f}",
+                "reason": f"占比仅 {w_pct:.2%}" + (f"且{odd_note}" if odd_note else "，净值贡献微弱"),
+                "mv": h["mv"],
+            })
+        elif floor_breached and trend == "弱势承压":
+            sq, lnote = valid_sell_qty(code, qty, 0.5)
+            actions.append({
+                "priority": 1,
+                "code": code,
+                "name": h["name"],
+                "board_label": h["board_label"],
+                "sector": sector,
+                "side": "sell",
+                "action": "触及15%地板·强制减仓",
+                "suggested_qty": sq,
+                "lot_note": lnote,
+                "trigger_zone": f"次日开盘 {last:.2f} 附近优先降仓至15%硬地板上方",
+                "stop_line": f"{low20:.2f} (20日低) / {stop_2atr:.2f} (2×ATR)",
+                "reason": f"权益跌破 {limits.max_further_drawdown:.0%} 地板线且走势弱于双均线",
+                "mv": h["mv"],
+            })
+        elif need_reduce and code in weak_legs:
+            partner = weak_legs[code]
+            sq, lnote = valid_sell_qty(code, qty, 0.5)
+            if sq == qty:
+                trig = f"反抽 {last:.2f}–{max(last, ma20):.2f}（MA20）附近优先出清 {sq:,} 股；跌破 {low20:.2f}（20日低）/{stop_2atr:.2f} 止损"
+            else:
+                trig = f"反抽 {ma20:.2f}–{max(ma20, ma60):.2f} 分批先减 {sq:,} 股（目标清仓 {qty:,} 股）；跌破 {low20:.2f}/{stop_2atr:.2f} 直接止损"
+            actions.append({
+                "priority": 2,
+                "code": code,
+                "name": h["name"],
+                "board_label": h["board_label"],
+                "sector": sector,
+                "side": "sell",
+                "action": "减冗余退出",
+                "suggested_qty": sq,
+                "lot_note": lnote,
+                "trigger_zone": trig,
+                "stop_line": f"{stop_2atr:.2f} (2×ATR) / 20日低 {low20:.2f}",
+                "reason": f"与 {partner['name']}({partner['code']}) 相关系数 {partner['corr']:.2f}，属同板块弱腿/高波腿",
+                "mv": h["mv"],
+            })
+        elif trend == "趋势走强":
+            trim_q, trim_note = valid_sell_qty(code, qty, 0.30)
+            actions.append({
+                "priority": 3,
+                "code": code,
+                "name": h["name"],
+                "board_label": h["board_label"],
+                "sector": sector,
+                "side": "hold",
+                "action": "持有·上移防线",
+                "suggested_qty": 0,
+                "lot_note": f"暂全持 {qty:,} 股（若冲高 {target_1_5r:.2f} 滞涨可顺势减 {trim_q:,} 股：{trim_note}）",
+                "trigger_zone": f"持有为主；若冲高 {target_1_5r:.2f} 滞涨可减 {trim_q:,} 股落袋；回踩守 {ma20:.2f}（MA20）",
+                "stop_line": f"移动防线 {stop_2atr:.2f} (2×ATR) / MA20 {ma20:.2f}",
+                "reason": "同时站上 MA20 与 MA60，趋势强于组合，移防线不猜顶",
+                "mv": h["mv"],
+            })
+        elif trend == "反弹修复":
+            extra_sec = f"；{sector}板块持2只，后续择强留一" if sec_counts[sector] >= 2 else ""
+            partner_note = "；冗余对相对较强腿" if code in keep_partners else ""
+            actions.append({
+                "priority": 3,
+                "code": code,
+                "name": h["name"],
+                "board_label": h["board_label"],
+                "sector": sector,
+                "side": "hold",
+                "action": "暂留观察·守 MA20",
+                "suggested_qty": 0,
+                "lot_note": f"暂持 {qty:,} 股",
+                "trigger_zone": f"站稳 MA20（{ma20:.2f}）上方观察突破 MA60（{ma60:.2f}）；收盘破 MA20 减半{extra_sec}",
+                "stop_line": f"{stop_2atr:.2f} (2×ATR) / MA20 {ma20:.2f}",
+                "reason": f"已收复 MA20 但未越 MA60（{ma60:.2f}）{partner_note}",
+                "mv": h["mv"],
+            })
+        else:
+            cut_q, cut_note = valid_sell_qty(code, qty, 0.50)
+            actions.append({
+                "priority": 3,
+                "code": code,
+                "name": h["name"],
+                "board_label": h["board_label"],
+                "sector": sector,
+                "side": "hold",
+                "action": "谨慎观察·严守防线",
+                "suggested_qty": 0,
+                "lot_note": f"暂持 {qty:,} 股（若破位至少减 {cut_q:,} 股：{cut_note}）",
+                "trigger_zone": f"破双均线状态；跌破 20日低 {low20:.2f} 或 {stop_2atr:.2f} 果断减 {cut_q:,} 股，反抽 MA60（{ma60:.2f}）重估",
+                "stop_line": f"20日低 {low20:.2f} / {stop_2atr:.2f} (2×ATR)",
+                "reason": "虽暂作板块保留腿，但仍低于双均线，不可再扛深跌",
+                "mv": h["mv"],
+            })
+
+    for w in watch:
+        code = w["code"]
+        theo_qty, _ = size_personal_buy(
+            code=code,
+            entry=round(float(w["last"]), 2),
+            stop=float(w["stop_2atr"]),
+            target=float(w["target_1_5r"]),
+            equity=equity,
+            cash=cash,
+            equity_floor=equity_floor,
+            open_positions=0,
+            limits=limits,
+            name=w["name"],
+            prev_close=float(w["preclose"]),
+        )
+        if floor_breached or open_cnt >= limits.target_max_positions:
+            actions.append({
+                "priority": 4,
+                "code": code,
+                "name": w["name"],
+                "board_label": w["board_label"],
+                "sector": w["sector"],
+                "side": "watch",
+                "action": "观望·暂不新开",
+                "suggested_qty": 0,
+                "lot_note": f"名额已满（{open_cnt} ≥ {limits.target_max_positions}）；待缩仓后按现金理论参考 ≤ {theo_qty:,} 股",
+                "trigger_zone": f"前置条件：先缩仓至 ≤{limits.target_max_positions - 1} 只，且放量站稳 MA20（{w['ma20']:.2f}）",
+                "stop_line": f"{w['stop_2atr']:.2f} (2×ATR) → {w['target_1_5r']:.2f} (1.5R)",
+                "reason": w["sizing_reason"],
+                "mv": 0.0,
+            })
+        elif w["sizing_decision"] == "APPROVED" and w["trend_state"] == "趋势走强":
+            actions.append({
+                "priority": 4,
+                "code": code,
+                "name": w["name"],
+                "board_label": w["board_label"],
+                "sector": w["sector"],
+                "side": "buy",
+                "action": "条件触发可买入",
+                "suggested_qty": int(w["sizing_qty"]),
+                "lot_note": f"风控核准 ≤ {int(w['sizing_qty']):,} 股",
+                "trigger_zone": f"MA20（{w['ma20']:.2f}）上方回踩不破介入，目标 {w['target_1_5r']:.2f}",
+                "stop_line": f"{w['stop_2atr']:.2f} (2×ATR)",
+                "reason": "持仓名额充足且站上双均线，符合 1.5% 风险与 ≥1.5x 盈亏比",
+                "mv": 0.0,
+            })
+        else:
+            actions.append({
+                "priority": 4,
+                "code": code,
+                "name": w["name"],
+                "board_label": w["board_label"],
+                "sector": w["sector"],
+                "side": "watch",
+                "action": "观望·等站稳均线",
+                "suggested_qty": 0,
+                "lot_note": f"名额允许（若触发信号核准 {int(w['sizing_qty']):,} 股）" if w["sizing_qty"] > 0 else w["sizing_reason"],
+                "trigger_zone": f"等待放量站稳 MA20（{w['ma20']:.2f}）与 MA60（{w['ma60']:.2f}）",
+                "stop_line": f"{w['stop_2atr']:.2f} (2×ATR) → {w['target_1_5r']:.2f} (1.5R)",
+                "reason": f"当前 {w['trend_state']}（60日年化波动 {w['vol60']:.1%}）",
+                "mv": 0.0,
+            })
+
+    actions.sort(key=lambda x: (x["priority"], -float(x.get("mv") or 0.0), x["code"]))
+
+    sold_map = {a["code"]: a["suggested_qty"] for a in actions if a["priority"] in (1, 2) and a["side"] == "sell" and a["suggested_qty"] > 0}
+    cash_freed = round(sum(q * float(holdings_by_code[c]["last"]) for c, q in sold_map.items()), 2)
+    after_cash = round(cash + cash_freed, 2)
+    after_mv = round(float(acc.get("market_value") or 0.0) - cash_freed, 2)
+    after_pos_ratio = round(after_mv / equity, 4) if equity > 0 else 0.0
+    after_holdings = sum(1 for h in holdings if int(h["qty"]) - sold_map.get(h["code"], 0) > 0)
+    after_risk = round(
+        sum(
+            ((int(h["qty"]) - sold_map.get(h["code"], 0)) / int(h["qty"])) * float(h["risk_to_2atr"])
+            for h in holdings
+            if int(h["qty"]) > 0
+        ),
+        2,
+    )
+    after_risk_pct = round(after_risk / equity, 4) if equity > 0 else 0.0
+
+    contingencies = [
+        f"【高开反抽预案】若 Priority 1/2 待减标的（如 {'/'.join(holdings_by_code[c]['name'] for c in sold_map) or '碎仓/弱腿'}）开盘高开或盘中反抽至 MA20 附近，按清单分批/整清兑现，不因盘中小反弹取消缩仓纪律。",
+        "【急跌破位预案】盘中任意持仓有效跌破各自 2×ATR 止损位（或收盘跌破 20 日低点），优先减仓或止损，确保不放大单日回撤。",
+        f"【15% 硬地板熔断】若账户总权益盘中逼近或跌破 ¥{equity_floor:,.2f}，立即暂停一切新开仓，对所有 MA20 下方弱势持仓执行至少减半保护。",
+    ]
+
+    return {
+        "for_date": next_date,
+        "summary": f"{next_date} 重点：优先处理 {len(sold_map)} 笔减仓/清碎仓（预计回笼现金 ¥{cash_freed:,.0f}），持仓降至 {after_holdings} 只、仓位降到 {after_pos_ratio:.1%}；其余持仓严守 2×ATR 防线；自选暂观望。",
+        "actions": [{k: v for k, v in a.items() if k != "mv"} for a in actions],
+        "after_priority_1_2": {
+            "reduced_count": len(sold_map),
+            "cash_freed": cash_freed,
+            "holdings_count": after_holdings,
+            "cash": after_cash,
+            "market_value": after_mv,
+            "position_ratio": after_pos_ratio,
+            "total_2atr_stop_risk": after_risk,
+            "total_2atr_stop_risk_pct": after_risk_pct,
+        },
+        "contingencies": contingencies,
+    }
+
+
+def render_action_plan_md(rep: dict[str, Any]) -> str:
+    acc = rep.get("account") or {}
+    plan = rep.get("next_day_plan") or {}
+    after = plan.get("after_priority_1_2") or {}
+    lines = [
+        f"# 次日操作指导清单（{plan.get('for_date', '—')}）",
+        "",
+        f"> 生成时间：{rep.get('generated_at')} ｜ 模式：{rep.get('mode')} ｜ **人工确认后在券商 APP 执行，本系统不自动下单**",
+        "",
+        f"- 账户权益：¥{acc.get('equity', 0):,.2f}（仓位 {acc.get('position_ratio', 0):.2%}，现金 ¥{acc.get('cash', 0):,.2f}）",
+        f"- 15% 硬地板：¥{acc.get('equity_floor', 0):,.2f}（当前缓冲 ¥{acc.get('remaining_dd_budget', 0):,.2f}）",
+        f"- 核心目标：{plan.get('summary', '')}",
+        "",
+        "## 逐只操作清单（按优先级排序）",
+        "",
+        "| 优先级 | 代码 | 名称 | 板块 | 动作 | 建议股数 | 触发价格区间 | 防守止损线 | 依据 |",
+        "|---|---|---|---|---|---:|---|---|---|",
+    ]
+    for a in plan.get("actions") or []:
+        qty_s = f"{a['suggested_qty']:,}" if a.get("suggested_qty") else "0"
+        lines.append(
+            f"| P{a['priority']} | {a['code']} | {a['name']} | {a['board_label']}·{a['sector']} | {a['action']} | {qty_s} | {a['trigger_zone']} | {a['stop_line']} | {a['reason']}（{a['lot_note']}） |"
+        )
+    lines.extend([
+        "",
+        "## 若完成 P1 + P2 减仓后的预期结构",
+        f"- 持仓只数：{acc.get('holdings_count')} 只 → **{after.get('holdings_count')} 只**（回笼现金 ¥{after.get('cash_freed', 0):,.2f}）",
+        f"- 现金 / 仓位：¥{acc.get('cash', 0):,.2f} ({acc.get('position_ratio', 0):.1%}) → **¥{after.get('cash', 0):,.2f} ({after.get('position_ratio', 0):.1%})**",
+        f"- 2×ATR 同步止损总风险：¥{acc.get('total_2atr_stop_risk', 0):,.2f} ({acc.get('total_2atr_stop_risk_pct', 0):.2%}) → **¥{after.get('total_2atr_stop_risk', 0):,.2f} ({after.get('total_2atr_stop_risk_pct', 0):.2%})**",
+        "",
+        "## 盘中应急预案",
+    ])
+    for c in plan.get("contingencies") or []:
+        lines.append(f"- {c}")
+    return "\n".join(lines) + "\n"
 
 
 def _esc(v: Any, default: str = "—") -> str:
@@ -486,6 +842,8 @@ def render_html(rep: dict[str, Any]) -> str:
     watch = rep.get("watchlist") or []
     sectors = rep.get("sectors") or []
     pairs = rep.get("redundant_pairs") or []
+    plan = rep.get("next_day_plan") or {}
+    after = plan.get("after_priority_1_2") or {}
 
     idx_cards = "".join(
         f"<div class='idx-item'><span>{_esc((indices.get(k) or {}).get('name', lbl))} "
@@ -500,6 +858,19 @@ def render_html(rep: dict[str, Any]) -> str:
         if acc.get("floor_breached")
         else f"<div class='banner ok'>🛡 15% 防火墙正常 · 距硬地板（{_money(acc.get('equity_floor'))}）尚余缓冲 {_money(acc.get('remaining_dd_budget'))} · 当前 2×ATR 同步止损总风险 {_money(acc.get('total_2atr_stop_risk'))}（{_pct(acc.get('total_2atr_stop_risk_pct'))}）</div>"
     )
+
+    plan_rows = "".join(
+        f"<tr><td><span class='tag {'p-sell' if a['side']=='sell' else ('p-hold' if a['side']=='hold' else 'p-watch')}'>P{a['priority']}</span></td>"
+        f"<td class='mono'>{_esc(a['code'])}</td><td>{_esc(a['name'])}</td>"
+        f"<td><span class='tag'>{_esc(a['board_label'])}</span> {_esc(a['sector'])}</td>"
+        f"<td><strong>{_esc(a['action'])}</strong></td>"
+        f"<td class='num mono'>{a['suggested_qty']:,}<div class='small muted'>{_esc(a['lot_note'])}</div></td>"
+        f"<td>{_esc(a['trigger_zone'])}</td>"
+        f"<td class='mono'>{_esc(a['stop_line'])}</td>"
+        f"<td class='muted'>{_esc(a['reason'])}</td></tr>"
+        for a in (plan.get("actions") or [])
+    )
+    contingencies_li = "".join(f"<li>{_esc(c)}</li>" for c in (plan.get("contingencies") or []))
 
     sec_cards = "".join(
         f"<div class='card'><div class='card-k'>{_esc(s['sector'])} ({s['count']}只)</div>"
@@ -561,6 +932,7 @@ body {{ margin:0; background:var(--bg); color:var(--text); font:13px/1.5 -apple-
 header, .panel, .card {{ background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:14px; }}
 header {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; }}
 h1 {{ margin:0; font-size:18px; }} h2 {{ margin:0 0 10px; font-size:14px; color:#cfd8e6; }}
+a {{ color:#8ab4f8; text-decoration:none; }} a:hover {{ text-decoration:underline; }}
 .cards {{ display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; }}
 .idx-bar {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; }}
 .idx-item {{ background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px 14px; display:flex; justify-content:space-between; font-weight:600; }}
@@ -568,6 +940,7 @@ h1 {{ margin:0; font-size:18px; }} h2 {{ margin:0 0 10px; font-size:14px; color:
 .banner {{ padding:10px 14px; border-radius:6px; font-weight:600; border:1px solid; }}
 .banner.ok {{ background:rgba(48,164,108,.12); border-color:rgba(48,164,108,.45); color:#8de8b5; }}
 .banner.danger {{ background:rgba(229,72,77,.15); border-color:rgba(229,72,77,.6); color:#ff8589; }}
+.preview-box {{ background:var(--panel2); border:1px solid var(--border); border-radius:6px; padding:10px 12px; margin-bottom:10px; display:flex; flex-wrap:wrap; gap:16px; font-size:12px; }}
 .tbl-wrap {{ overflow-x:auto; }}
 table {{ width:100%; border-collapse:collapse; font-size:12px; white-space:nowrap; }}
 th, td {{ padding:7px 8px; border-bottom:1px solid var(--border); text-align:left; vertical-align:top; }}
@@ -576,16 +949,32 @@ th {{ color:var(--muted); background:var(--panel2); }}
 .up {{ color:var(--up); }} .down {{ color:var(--down); }} .muted {{ color:var(--muted); }} .small {{ font-size:11px; }} .warn {{ color:#f5a623; }}
 .tag {{ display:inline-block; padding:1px 6px; border-radius:4px; font-size:11px; background:var(--panel2); border:1px solid var(--border); }}
 .warn-tag {{ border-color:rgba(245,166,35,.5); color:#f7b955; }}
+.p-sell {{ border-color:rgba(245,166,35,.6); color:#ffd166; }}
+.p-hold {{ border-color:rgba(91,141,239,.6); color:#8ab4f8; }}
+.p-watch {{ border-color:var(--border); color:var(--muted); }}
+ul {{ margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:12px; }}
 @media (max-width:900px) {{ .cards, .idx-bar {{ grid-template-columns:1fr; }} }}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <div><h1>{_esc(rep.get('title'))}</h1><div class="small muted">纯本地私有盯盘（.gitignore 隔离，不上传 GitHub）</div></div>
-    <div class="small muted mono">数据模式: {_esc(rep.get('mode'))} · 生成时间: {_esc(rep.get('generated_at'))}</div>
+    <div><h1>{_esc(rep.get('title'))}</h1><div class="small muted">纯本地私有盯盘（.gitignore 隔离，不上传 GitHub） · <a href="/paper">查看通用纸面研究台</a></div></div>
+    <div class="small muted mono">下一交易日: {_esc(rep.get('next_trade_date'))} · 模式: {_esc(rep.get('mode'))} · {_esc(rep.get('generated_at'))}</div>
   </header>
   {banner}
+  <section class="panel">
+    <h2>次日操作指导清单（{_esc(plan.get('for_date'))} 开盘前确认 · 人工在券商 APP 下单）</h2>
+    <div class="preview-box">
+      <span><strong>执行 P1+P2 后预演：</strong>持仓 {acc.get('holdings_count')} 只 → <strong>{after.get('holdings_count')} 只</strong></span>
+      <span>回笼现金 <strong>{_money(after.get('cash_freed'))}</strong>（总现金 → <strong>{_money(after.get('cash'))}</strong>，仓位 → <strong>{_pct(after.get('position_ratio'))}</strong>）</span>
+      <span>2×ATR 同步止损总风险：{_pct(acc.get('total_2atr_stop_risk_pct'))} → <strong>{_pct(after.get('total_2atr_stop_risk_pct'))}</strong></span>
+    </div>
+    <div class="tbl-wrap"><table><thead><tr>
+      <th>级</th><th>代码</th><th>名称</th><th>板块</th><th>建议动作</th><th class="num">参考股数</th><th>触发价区间</th><th>防守止损线</th><th>依据</th>
+    </tr></thead><tbody>{plan_rows}</tbody></table></div>
+    <ul>{contingencies_li}</ul>
+  </section>
   <section class="idx-bar">{idx_cards}</section>
   <section class="cards">
     <div class="card"><div class="card-k">当前总权益（含现金）</div><div class="card-v mono">{_money(acc.get('equity'))}</div><div class="card-sub muted">总成本 {_money(acc.get('total_cost'))}</div></div>
@@ -631,14 +1020,21 @@ def main():
 
     rep_dir.mkdir(parents=True, exist_ok=True)
     (rep_dir / "my_desk.json").write_text(json.dumps(rep, ensure_ascii=False, indent=1), encoding="utf-8")
+    (rep_dir / "my_action_plan.md").write_text(render_action_plan_md(rep), encoding="utf-8")
     (rep_dir / "my_dashboard.html").write_text(render_html(rep), encoding="utf-8")
 
     acc = rep["account"]
+    plan = rep["next_day_plan"]
     print(
         f"Personal Desk [{rep['mode']}] | equity=¥{acc['equity']:,.2f} (mv=¥{acc['market_value']:,.2f}, cash=¥{acc['cash']:,.2f}) | "
         f"floor(15%)=¥{acc['equity_floor']:,.2f} | 2ATR_risk=¥{acc['total_2atr_stop_risk']:,.2f} ({acc['total_2atr_stop_risk_pct']:.1%}) | "
-        f"holdings={acc['holdings_count']} | redundant_pairs={len(rep['redundant_pairs'])}"
+        f"next={plan['for_date']}"
     )
+    print(f"Action Summary: {plan['summary']}")
+    for act in plan["actions"]:
+        if act["priority"] <= 3:
+            q_txt = f"卖出 {act['suggested_qty']:,} 股" if act["side"] == "sell" else act["action"]
+            print(f"  [P{act['priority']}] {act['code']} {act['name']} -> {q_txt} | {act['trigger_zone']} | 止损 {act['stop_line']}")
 
     if a.size:
         code, entry_s, stop_s, target_s = a.size
