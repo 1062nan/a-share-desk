@@ -1357,6 +1357,72 @@ def test_monitor_alerts_news_dedup_and_wecom_card(tmp_path):
         assert "|---" not in ch
 
 
+def test_screenshot_pnl_tolerance_and_qq_smartbox_fallback(tmp_path, monkeypatch):
+    from desk import jobs, screenshot
+
+    _seed_generic_data(tmp_path)
+    monkeypatch.setattr(
+        jobs,
+        "tencent_quotes",
+        lambda codes: {"000001": {"name": "平安银行", "price": 45.0, "preclose": 44.8, "open": 44.9}},
+    )
+
+    # 1) 深套持仓存在 ~1.7% 分红/手续费/摊薄口径差异，不应误报警
+    ext_ok = screenshot.ScreenshotExtraction(
+        broker_app="同花顺",
+        available_cash=20000.0,
+        holdings=[
+            screenshot.RawHolding(
+                name="平安银行",
+                code="000001",
+                qty=1000,
+                cost=150.0,
+                current_price=45.0,
+                market_value=45000.0,
+                pnl=-103000.0,  # (45 - 150) * 1000 = -105000, 差 2000 < max(150000*0.08, 200)
+            )
+        ],
+    )
+    res_ok = screenshot.verify_and_normalize(ext_ok, data_dir=tmp_path, live=True)
+    assert not any("盈亏(" in w for w in res_ok["holdings"][0]["warnings"])
+
+    # 2) 成本与现价未倒置但成本识别错位/盈亏正负相反（>8% 且反号），必须报警
+    ext_bad = screenshot.ScreenshotExtraction(
+        broker_app="同花顺",
+        available_cash=20000.0,
+        holdings=[
+            screenshot.RawHolding(
+                name="平安银行",
+                code="000001",
+                qty=1000,
+                cost=15.0,
+                current_price=45.0,
+                market_value=45000.0,
+                pnl=-103000.0,
+            )
+        ],
+    )
+    res_bad = screenshot.verify_and_normalize(ext_bad, data_dir=tmp_path, live=True)
+    assert any("差距较大" in w for w in res_bad["holdings"][0]["warnings"])
+
+    # 3) 无本地 universe.csv 且新浪联想超时失败时，腾讯 Smartbox 自动兜底匹配创业板标的
+    empty_dir = tmp_path / "empty_data"
+    empty_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(screenshot, "_sina_suggest_lookup", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("timeout")))
+
+    class _FakeQQResp:
+        text = 'v_hint="sz~300750~\\u5b81\\u5fb7\\u65f6\\u4ee3~ndsd~GP-A"'
+
+    monkeypatch.setattr(screenshot.requests, "get", lambda *a, **kw: _FakeQQResp())
+    hit = screenshot.StockResolver(data_dir=empty_dir).resolve(query_name="宁德时代", allow_online=True)
+    assert hit["code"] == "300750"
+    assert hit["name"] == "宁德时代"
+    assert hit["board"] == "chinext"
+    assert hit["match_type"] == "exact"
+    assert hit["warning"] == ""
+
+
+
 
 
 

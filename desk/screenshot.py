@@ -186,6 +186,55 @@ def _sina_suggest_lookup(query: str, timeout: float = 5.0) -> list[dict[str, str
     return out
 
 
+def _qq_smartbox_lookup(query: str, timeout: float = 5.0) -> list[dict[str, str]]:
+    q = str(query or "").strip()
+    if not q:
+        return []
+    url = f"https://smartbox.gtimg.cn/s3/?v=2&q={quote(q)}&t=gp"
+    r = requests.get(url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"})
+    if '"' not in r.text:
+        return []
+    payload = r.text.split('"', 1)[1].rsplit('"', 1)[0].strip()
+    if not payload or payload == "N":
+        return []
+    out: list[dict[str, str]] = []
+    for item in payload.split("^"):
+        if not item:
+            continue
+        parts = item.split("~")
+        if len(parts) < 5:
+            continue
+        mkt, code_raw, raw_name, _pinyin, sec_type = parts[:5]
+        if mkt.strip().lower() not in ("sh", "sz"):
+            continue
+        if not sec_type.strip().upper().startswith("GP-A"):
+            continue
+        code = _clean_code(code_raw)
+        if not code or ashare.board(code) not in ("main", "chinext", "star"):
+            continue
+        try:
+            decoded = json.loads(f'"{raw_name}"')
+        except Exception:  # noqa: BLE001
+            decoded = raw_name
+        clean_nm = str(decoded or "").strip()
+        if clean_nm:
+            out.append({"code": code, "short": clean_nm, "name": clean_nm})
+    return out
+
+
+def _online_suggest_lookup(query: str, timeout: float = 5.0) -> list[dict[str, str]]:
+    try:
+        hits = _sina_suggest_lookup(query, timeout=timeout)
+        if hits:
+            return hits
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return _qq_smartbox_lookup(query, timeout=timeout)
+    except Exception:  # noqa: BLE001
+        return []
+
+
 class StockResolver:
     """结合已有配置、data/universe.csv 与新浪联想，将股票简称精确解析为 6 位 A 股代码。"""
 
@@ -238,7 +287,7 @@ class StockResolver:
             )
             if not name and allow_online:
                 try:
-                    hits = _sina_suggest_lookup(code)
+                    hits = _online_suggest_lookup(code)
                     for h in hits:
                         if h["code"] == code:
                             name = h["name"]
@@ -323,15 +372,16 @@ class StockResolver:
                     "warning": "名称疑有截断，已按股票池唯一前缀匹配，请核对",
                 }
 
-        # 4) 在线新浪联想接口匹配
+        # 4) 在线联想接口匹配（新浪优先 + 腾讯 Smartbox 容错兜底）
         if allow_online:
-            for q_try in dict.fromkeys([raw_name, norm_q]):
+            q_candidates = list(dict.fromkeys([raw_name, norm_q]))
+            trunc_q = norm_q[:4] if len(norm_q) >= 4 else ""
+            if trunc_q and trunc_q not in q_candidates:
+                q_candidates.append(trunc_q)
+            for q_try in q_candidates:
                 if not q_try:
                     continue
-                try:
-                    hits = _sina_suggest_lookup(q_try)
-                except Exception:  # noqa: BLE001
-                    hits = []
+                hits = _online_suggest_lookup(q_try)
                 if not hits:
                     continue
                 for h in hits:
@@ -348,6 +398,10 @@ class StockResolver:
                     hits,
                     key=lambda h: SequenceMatcher(None, norm_q, _norm_name(h["name"])).ratio(),
                 )
+                ratio = SequenceMatcher(None, norm_q, _norm_name(best["name"])).ratio()
+                is_trunc = bool(trunc_q and q_try == trunc_q and q_try not in (raw_name, norm_q))
+                if is_trunc and ratio < 0.45:
+                    continue
                 return {
                     "code": best["code"],
                     "name": best["name"],
@@ -534,9 +588,16 @@ def verify_and_normalize(
 
         if pnl is not None and cost is not None and cur_px is not None and qty > 0:
             est_pnl = (cur_px - cost) * qty
-            tol = max(abs(mv or (cur_px * qty)) * 0.03, 50.0)
-            if abs(est_pnl - pnl) > tol:
-                warnings.append(f"盈亏({pnl:,.2f})与 (现价-成本)×股数({est_pnl:,.2f}) 存在偏差，请复核")
+            cur_mv = abs(mv if mv is not None else (cur_px * qty))
+            cost_val = abs(cost * qty)
+            base_scale = max(cost_val, cur_mv, abs(pnl), 1.0)
+            diff = abs(est_pnl - pnl)
+            sign_flip = (est_pnl * pnl < 0) and (diff > max(cur_mv * 0.02, 200.0))
+            large_gap = diff > max(base_scale * 0.08, 200.0)
+            if sign_flip or large_gap:
+                warnings.append(
+                    f"盈亏({pnl:,.2f})与 (现价-成本)×股数({est_pnl:,.2f}) 差距较大（超 8% 或正负号相反），可能因分红/摊薄成本口径差异或识别串列，请核对成本与股数"
+                )
 
         if board == "star" and qty < 200:
             warnings.append("科创板不足200股碎仓（卖出须一次性报单）")
