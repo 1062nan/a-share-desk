@@ -1,0 +1,24 @@
+{
+  "title": "我的聚焦板块与持仓盯盘台（示例）",
+  "baseline_equity": 500000.0,
+  "cash": 100000.0,
+  "limits": {
+    "max_further_drawdown": 0.15,
+    "risk_per_trade": 0.015,
+    "max_single_name": 0.30,
+    "target_max_positions": 4,
+    "min_reward": 1.5,
+    "allow_chinext": true,
+    "allow_star": true,
+    "allow_bse": false,
+    "allow_st": false
+  },
+  "holdings": [
+    { "code": "000001", "name": "平安银行", "sector": "金融示例", "cost": 11.50, "qty": 5000 },
+    { "code": "300750", "name": "宁德时代", "sector": "新能源示例", "cost": 210.00, "qty": 500 },
+    { "code": "688981", "name": "中芯国际", "sector": "半导体示例", "cost": 110.00, "qty": 400 }
+  ],
+  "watchlist": [
+    { "code": "600519", "name": "贵州茅台", "sector": "消费示例" }
+  ]
+}

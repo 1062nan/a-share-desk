@@ -164,3 +164,19 @@ chmod a-w risk/engine.py risk/limits.md
 - 云端：`echo "manual stop" | gcloud storage cp - gs://YOUR_PROJECT_ID-ashare-desk/paper/HALT`
 
 台子恢复交易必须由**人类**手动检查日志并删除 `HALT` 文件。
+
+---
+
+## 七、精简自选 + 个人持仓人工盯盘模式（零密钥、不入库）
+
+如果你只做少数重点板块与几只持仓股、全部人工下单，不需要开启全市场纸面流水线或任何券商接口：
+
+1. 将匿名模板 [`desk/my_desk.example.json`](desk/my_desk.example.json) 复制到已被 `.gitignore` 永久排除的私有路径 `paper/state/my_desk.json`，填入你的关注板块、持仓代码/成本/股数与可用现金。
+2. 运行诊断生成实时风险报告、15% 回撤硬地板、2×ATR 止损位与同板块高相关冗余对：
+   ```bash
+   uv run python -m desk.personal
+   # 试算单笔新开仓建议股数（仅输出给人工参考）
+   uv run python -m desk.personal --size 300394 143.8 125.0 175.0
+   ```
+3. 启动 [`desk/serve.py`](desk/serve.py) 后访问 `/my` 查看本地生成的个人专属看板（`reports/my_desk.json` 与 `reports/my_dashboard.html` 同属 `.gitignore` 忽略范围，绝不会随代码推送到公开仓库）。
+

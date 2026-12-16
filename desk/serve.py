@@ -12,9 +12,16 @@ class H(SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/index.html"):
             self.path = "/dashboard.html"
-        if not (REPORTS / self.path.lstrip("/").split("?")[0]).exists() and self.path == "/dashboard.html":
-            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers()
-            self.wfile.write("<h3>还没有报告：等 desk-night 跑完一次。</h3>".encode()); return
+        elif self.path in ("/my", "/my/", "/my.html"):
+            self.path = "/my_dashboard.html"
+        target = self.path.lstrip("/").split("?")[0]
+        if not (REPORTS / target).exists():
+            if self.path == "/dashboard.html":
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers()
+                self.wfile.write("<h3>还没有报告：等 desk-night 跑完一次。</h3>".encode()); return
+            if self.path == "/my_dashboard.html":
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers()
+                self.wfile.write("<h3>尚未生成个人持仓盯盘看板：请先运行 uv run python -m desk.personal。</h3>".encode()); return
         return super().do_GET()
 
     def do_POST(self):

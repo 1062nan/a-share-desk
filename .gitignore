@@ -11,5 +11,6 @@ reports/dashboard.html
 reports/desk.json
 reports/tonight.json
 reports/brief_*.md
+reports/my_*
 backtests/results/
 

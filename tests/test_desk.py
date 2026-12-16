@@ -487,4 +487,90 @@ def test_dashboard_renders_boards_indices_and_permissions():
         assert expected in html_out
 
 
+def test_personal_desk_analysis_dd_floor_corr_and_odd_lot(tmp_path):
+    from desk import personal
+
+    dates = pd.bdate_range("2026-01-01", periods=80).strftime("%Y-%m-%d")
+    rng = np.random.default_rng(7)
+    base_ret = rng.normal(0.001, 0.02, size=80)
+    p1 = 20.0 * np.cumprod(1.0 + base_ret)
+    p2 = 30.0 * np.cumprod(1.0 + base_ret + rng.normal(0.0, 0.001, size=80))
+    p3 = 40.0 * np.cumprod(1.0 + rng.normal(0.0, 0.02, size=80))
+    p4 = 25.0 * np.cumprod(1.0 + rng.normal(0.0, 0.02, size=80))
+
+    for code, closes in (("600001", p1), ("600002", p2), ("688001", p3), ("300001", p4)):
+        _write_csv(tmp_path, code, [
+            {
+                "date": d,
+                "open": round(float(c * 0.995), 2),
+                "high": round(float(c * 1.02), 2),
+                "low": round(float(c * 0.98), 2),
+                "close": round(float(c), 2),
+                "volume": 1e6,
+                "amount": 1e8,
+                "turnover": 0.02,
+                "hfq_factor": 1.0,
+            }
+            for d, c in zip(dates, closes)
+        ])
+
+    cfg = {
+        "title": "测试 <script>alert(1)</script>",
+        "cash": 50_000.0,
+        "limits": {"max_further_drawdown": 0.15, "target_max_positions": 4},
+        "holdings": [
+            {"code": "600001", "name": "航天甲", "sector": "航天", "cost": 25.0, "qty": 1000},
+            {"code": "600002", "name": "航天乙", "sector": "航天", "cost": 35.0, "qty": 1000},
+            {"code": "688001", "name": "芯片碎仓", "sector": "芯片", "cost": 45.0, "qty": 100},
+        ],
+        "watchlist": [
+            {"code": "300001", "name": "创业自选", "sector": "CPO"},
+        ],
+    }
+    rep = personal.analyze_personal(cfg, data_dir=tmp_path, live=False)
+    acc = rep["account"]
+    assert acc["holdings_count"] == 3
+    assert acc["floor_breached"] is False
+    assert acc["equity_floor"] == pytest.approx(round(acc["equity"] * 0.85, 2))
+    assert acc["total_2atr_stop_risk"] > 0
+    assert any(p["both_held"] and {p["code_a"], p["code_b"]} == {"600001", "600002"} and p["corr"] > 0.90 for p in rep["redundant_pairs"])
+    star_row = next(r for r in rep["holdings"] if r["code"] == "688001")
+    assert "不足200股碎仓" in star_row["odd_lot_note"]
+    assert rep["watchlist"][0]["sizing_decision"] == "APPROVED"
+
+    # 若基准权益远高于当前权益 -> 触发 15% 硬地板熔断
+    cfg_breach = {**cfg, "baseline_equity": acc["equity"] * 1.25}
+    rep_breach = personal.analyze_personal(cfg_breach, data_dir=tmp_path, live=False)
+    assert rep_breach["account"]["floor_breached"] is True
+    assert "floor breached" in rep_breach["watchlist"][0]["sizing_reason"]
+
+    html_out = personal.render_html(rep)
+    assert "<script>alert(1)</script>" not in html_out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
+
+
+def test_personal_sizing_floor_cap_and_star_lot():
+    from desk.personal import PersonalLimits, size_personal_buy
+
+    lim = PersonalLimits()
+    # 1) 触发 15% 回撤地板直接熔断
+    q, why = size_personal_buy("300750", 200.0, 190.0, 220.0, equity=400_000, cash=50_000, equity_floor=400_067, open_positions=2, limits=lim)
+    assert q == 0 and "15% drawdown floor" in why
+
+    # 2) 超出目标持仓数量上限拦截（督促先缩仓）
+    q, why = size_personal_buy("300750", 200.0, 190.0, 220.0, equity=500_000, cash=50_000, equity_floor=400_000, open_positions=4, limits=lim)
+    assert q == 0 and "target cap" in why
+
+    # 3) 单票 30% 上限截断：equity=100k, cash=100k, entry=10, stop=9.99 -> 按风险可买 15000 股，被 30% 单票上限卡在 3000 股
+    q, why = size_personal_buy("000001", 10.0, 9.99, 10.1, equity=100_000, cash=100_000, equity_floor=80_000, open_positions=1, limits=lim)
+    assert why == "APPROVED" and q == 3000
+
+    # 4) 科创板 200 股起 + 1 股递增：0.015 * 100000 / 3.5 = 428.57 -> 428 股；低于 200 股被拒
+    q, why = size_personal_buy("688041", 50.0, 46.5, 56.0, equity=100_000, cash=100_000, equity_floor=80_000, open_positions=1, limits=lim)
+    assert why == "APPROVED" and q == 428
+    q, why = size_personal_buy("688041", 50.0, 40.0, 70.0, equity=100_000, cash=100_000, equity_floor=80_000, open_positions=1, limits=lim)
+    assert q == 0 and "board lot" in why
+
+
+
 
