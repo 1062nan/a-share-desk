@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -566,25 +569,25 @@ def test_personal_sizing_floor_cap_and_star_lot():
     assert why == "APPROVED" and q == 3000
 
     # 4) 科创板 200 股起 + 1 股递增：0.015 * 100000 / 3.5 = 428.57 -> 428 股；低于 200 股被拒
-    q, why = size_personal_buy("688041", 50.0, 46.5, 56.0, equity=100_000, cash=100_000, equity_floor=80_000, open_positions=1, limits=lim)
+    q, why = size_personal_buy("688981", 50.0, 46.5, 56.0, equity=100_000, cash=100_000, equity_floor=80_000, open_positions=1, limits=lim)
     assert why == "APPROVED" and q == 428
-    q, why = size_personal_buy("688041", 50.0, 40.0, 70.0, equity=100_000, cash=100_000, equity_floor=80_000, open_positions=1, limits=lim)
+    q, why = size_personal_buy("688981", 50.0, 40.0, 70.0, equity=100_000, cash=100_000, equity_floor=80_000, open_positions=1, limits=lim)
     assert q == 0 and "board lot" in why
 
 
 def test_valid_sell_qty_star_and_main_rules():
     from desk.personal import valid_sell_qty
 
-    q_star_293, note_293 = valid_sell_qty("688347", 293, 0.5)
-    assert q_star_293 == 293 and "≥200" in note_293
+    q_star_310, note_310 = valid_sell_qty("688981", 310, 0.5)
+    assert q_star_310 == 310 and "≥200" in note_310
 
-    q_star_500, _ = valid_sell_qty("688347", 500, 0.5)
+    q_star_500, _ = valid_sell_qty("688981", 500, 0.5)
     assert q_star_500 == 250
 
-    q_star_100, _ = valid_sell_qty("688825", 100, 0.5)
+    q_star_100, _ = valid_sell_qty("688001", 100, 0.5)
     assert q_star_100 == 100
 
-    q_main_1200, _ = valid_sell_qty("600118", 1200, 0.5)
+    q_main_1200, _ = valid_sell_qty("600519", 1200, 0.5)
     assert q_main_1200 == 600
 
 
@@ -647,6 +650,238 @@ def test_personal_next_day_plan_actions_and_after_preview(tmp_path):
     assert "次日操作指导清单" in md and "2026-04-23" in md
     html_out = personal.render_html(rep)
     assert "次日操作指导清单" in html_out and "执行 P1+P2 后预演" in html_out
+
+
+def _seed_generic_data(data_dir: Path, codes: tuple[str, ...] = ("000001", "300750", "688981", "600519")):
+    names_map = {"000001": "平安银行", "300750": "宁德时代", "688981": "中芯国际", "600519": "贵州茅台"}
+    prices_map = {"000001": 12.5, "300750": 220.0, "688981": 115.0, "600519": 1520.0}
+    dates = pd.bdate_range("2026-01-01", periods=70).strftime("%Y-%m-%d")
+    data_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"trade_date": list(dates) + ["2026-04-10"]}).to_csv(data_dir / "calendar.csv", index=False)
+    for bcode in ("000300", "000905", "399006", "000688"):
+        pd.DataFrame({"date": dates, "close": [3000.0 + i for i in range(len(dates))]}).to_csv(
+            data_dir / f"bench_{bcode}.csv", index=False
+        )
+    pd.DataFrame(
+        [{"code": c, "name": names_map[c], "source": "core", "included": ""} for c in codes]
+    ).to_csv(data_dir / "universe.csv", index=False)
+    rng = np.random.default_rng(21)
+    for c in codes:
+        rets = rng.normal(0.001, 0.018, size=len(dates))
+        series = prices_map[c] * np.cumprod(1.0 + rets)
+        _write_csv(data_dir, c, [
+            {
+                "date": d,
+                "open": round(float(px * 0.995), 2),
+                "high": round(float(px * 1.02), 2),
+                "low": round(float(px * 0.98), 2),
+                "close": round(float(px), 2),
+                "volume": 1e6,
+                "amount": 1e8,
+                "turnover": 0.02,
+                "hfq_factor": 1.0,
+            }
+            for d, px in zip(dates, series)
+        ])
+
+
+def test_screenshot_parse_text_and_table(tmp_path):
+    from desk import screenshot
+
+    _seed_generic_data(tmp_path)
+    txt = "平安银行 11.50 5000股；300750 宁德时代 成本210 500股；可用资金 10万"
+    res = screenshot.parse_holdings_text(txt, data_dir=tmp_path, live=False)
+    assert res["ok"] is True
+    assert res["cash"] == 100000.0 and res["cash_source"] == "screenshot"
+    by_code = {h["code"]: h for h in res["holdings"]}
+    assert set(by_code) == {"000001", "300750"}
+    assert by_code["000001"]["qty"] == 5000 and by_code["000001"]["cost"] == 11.5
+    assert by_code["300750"]["qty"] == 500 and by_code["300750"]["cost"] == 210.0
+
+    tsv = (
+        "证券代码\t证券名称\t股票余额\t可用余额\t成本价\t当前价\t最新市值\t浮动盈亏\n"
+        "688981\t中芯国际\t400\t400\t110.00\t115.00\t46000.00\t2000.00\n"
+        "可用资金：8.5万"
+    )
+    res_tbl = screenshot.parse_holdings_text(tsv, data_dir=tmp_path, live=False)
+    assert res_tbl["cash"] == 85000.0
+    assert len(res_tbl["holdings"]) == 1
+    assert res_tbl["holdings"][0]["code"] == "688981" and res_tbl["holdings"][0]["qty"] == 400
+
+
+def test_screenshot_verify_swap_dedup_and_skip(tmp_path, monkeypatch):
+    from desk import jobs, screenshot
+
+    _seed_generic_data(tmp_path)
+    monkeypatch.setattr(
+        jobs,
+        "tencent_quotes",
+        lambda codes: {"000001": {"name": "平安银行", "price": 12.5, "preclose": 12.4, "open": 12.45}},
+    )
+    ext = screenshot.ScreenshotExtraction(
+        broker_app="同花顺测试",
+        total_assets=100000.0,
+        total_market_value=24800.0,
+        holdings=[
+            # 故意把 cost 与 current_price 写反，检验实盘交叉校验自动修正
+            screenshot.RawHolding(
+                name="平安银行", code="", qty=2000, cost=12.40, current_price=15.00, market_value=24800.0, pnl=-5200.0
+            ),
+            # 翻页重复行
+            screenshot.RawHolding(name="平安银行", code="000001", qty=2000),
+            # 已清仓 0 股与非 A 股代码应自动过滤
+            screenshot.RawHolding(name="宁德时代", code="300750", qty=0),
+            screenshot.RawHolding(name="国债逆回购", code="204001", qty=100),
+        ],
+    )
+    existing = {"holdings": [{"code": "688981", "name": "中芯国际", "sector": "半导体", "cost": 110.0, "qty": 400}]}
+    res = screenshot.verify_and_normalize(ext, existing_cfg=existing, data_dir=tmp_path, live=True, merge_mode="merge")
+    assert res["cash"] == 75200.0 and res["cash_source"] == "inferred_from_assets"
+    assert len(res["skipped"]) == 2
+    by_code = {h["code"]: h for h in res["holdings"]}
+    assert by_code["000001"]["cost"] == 15.0 and by_code["000001"]["current_price"] == 12.4
+    assert any("成本/现价" in w for w in by_code["000001"]["warnings"])
+    assert by_code["688981"]["source"] == "existing" and by_code["688981"]["sector"] == "半导体"
+
+
+def test_screenshot_gemini_structured_mock(tmp_path, monkeypatch):
+    from desk import screenshot
+
+    _seed_generic_data(tmp_path)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    with pytest.raises(ValueError, match="Gemini API Key"):
+        screenshot.parse_screenshots_gemini([(b"\x89PNG\r\n\x1a\nxxx", "image/png", "shot.png")], data_dir=tmp_path, live=False)
+
+    captured = {}
+
+    class _FakeResp:
+        def __init__(self, parsed):
+            self.parsed = parsed
+            self.text = parsed.model_dump_json()
+
+    class _FakeModels:
+        def generate_content(self, model, contents, config):
+            captured["model"] = model
+            captured["contents"] = contents
+            captured["config"] = config
+            return _FakeResp(
+                screenshot.ScreenshotExtraction(
+                    broker_app="同花顺",
+                    available_cash=65000.0,
+                    holdings=[screenshot.RawHolding(name="中芯国际", code="", qty=400, cost=110.0, current_price=115.0)],
+                )
+            )
+
+    class _FakeClient:
+        def __init__(self, api_key):
+            captured["api_key"] = api_key
+            self.models = _FakeModels()
+
+    import google.genai as real_genai
+    monkeypatch.setattr(real_genai, "Client", _FakeClient)
+
+    existing = {"holdings": [{"code": "688981", "name": "中芯国际", "sector": "半导体", "cost": 100.0, "qty": 200}]}
+    res = screenshot.parse_screenshots_gemini(
+        [(b"\x89PNG\r\n\x1a\nxxx", "image/png", "shot1.png")],
+        api_key="secret-demo-key",
+        existing_cfg=existing,
+        data_dir=tmp_path,
+        live=False,
+    )
+    assert captured["api_key"] == "secret-demo-key"
+    assert len(captured["contents"]) == 2
+    assert res["engine"].startswith("gemini:")
+    assert res["cash"] == 65000.0
+    assert res["holdings"][0]["code"] == "688981" and res["holdings"][0]["sector"] == "半导体"
+
+    # 错误信息脱敏验证（绝不泄露 Key）
+    class _FailModels:
+        def generate_content(self, **_kw):
+            raise RuntimeError("401 API_KEY_INVALID secret-demo-key")
+
+    class _FailClient:
+        def __init__(self, api_key):
+            self.models = _FailModels()
+
+    monkeypatch.setattr(real_genai, "Client", _FailClient)
+    with pytest.raises(ValueError) as ei:
+        screenshot.parse_screenshots_gemini([(b"\x89PNG\r\n\x1a\nxxx", "image/png", "s.png")], api_key="secret-demo-key", data_dir=tmp_path, live=False)
+    assert "secret-demo-key" not in str(ei.value) and "Key" in str(ei.value)
+
+
+def test_serve_workbench_onboarding_save_refresh_and_readonly(tmp_path):
+    import threading
+    import requests
+    from desk import serve
+
+    data_dir = tmp_path / "data"
+    state_dir = tmp_path / "state"
+    rep_dir = tmp_path / "reports"
+    _seed_generic_data(data_dir)
+
+    # 1) 只读模式保护
+    ro_srv = serve.create_server("127.0.0.1", 0, reports_dir=rep_dir, state_dir=state_dir, data_dir=data_dir, write_enabled=False, live=False)
+    ro_port = ro_srv.server_address[1]
+    ro_th = threading.Thread(target=ro_srv.serve_forever, daemon=True)
+    ro_th.start()
+    try:
+        r_ro = requests.post(f"http://127.0.0.1:{ro_port}/api/personal/save", json={"cash": 10000}, timeout=5)
+        assert r_ro.status_code == 403
+        st_ro = requests.get(f"http://127.0.0.1:{ro_port}/api/personal/state", timeout=5).json()
+        assert st_ro["ui_write_enabled"] is False and st_ro["config"] is None
+    finally:
+        ro_srv.shutdown()
+        ro_srv.server_close()
+
+    # 2) 可写工作台：首次引导建仓 -> 解析文本 -> 保存建档 -> 看板展现 -> 一键刷新
+    srv = serve.create_server("127.0.0.1", 0, reports_dir=rep_dir, state_dir=state_dir, data_dir=data_dir, write_enabled=True, live=False)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        r_home = requests.get(f"{base}/", timeout=5)
+        assert r_home.status_code == 200 and "wb-dropzone" in r_home.text and "初始化" in r_home.text
+
+        r_res = requests.get(f"{base}/api/personal/resolve", params={"q": "平安银行"}, timeout=5).json()
+        assert r_res["ok"] is True and r_res["item"]["code"] == "000001"
+
+        r_txt = requests.post(
+            f"{base}/api/personal/parse-text",
+            json={"text": "平安银行 11.5 5000股；可用资金 10万", "mode": "replace"},
+            timeout=5,
+        ).json()
+        assert r_txt["ok"] is True and r_txt["holdings"][0]["code"] == "000001"
+        assert not (state_dir / "my_desk.json").exists()
+
+        r_save = requests.post(
+            f"{base}/api/personal/save",
+            json={
+                "config": {
+                    "cash": 100000.0,
+                    "limits": {"max_further_drawdown": 0.15, "target_max_positions": 4},
+                    "holdings": [{"code": "000001", "name": "平安银行", "sector": "金融", "qty": 5000, "cost": 11.5}],
+                    "watchlist": [{"code": "600519", "name": "贵州茅台", "sector": "消费"}],
+                }
+            },
+            timeout=10,
+        )
+        assert r_save.status_code == 200 and r_save.json()["ok"] is True
+        saved_cfg = json.loads((state_dir / "my_desk.json").read_text(encoding="utf-8"))
+        assert saved_cfg["baseline_equity"] > 0
+        assert (rep_dir / "my_dashboard.html").exists() and (rep_dir / "my_action_plan.md").exists()
+
+        r_dash = requests.get(f"{base}/", timeout=5)
+        assert r_dash.status_code == 200 and "次日操作指导清单" in r_dash.text and "上传截图更新持仓" in r_dash.text
+
+        r_ref = requests.post(f"{base}/api/personal/refresh", json={}, timeout=10)
+        assert r_ref.status_code == 200 and r_ref.json()["ok"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
 
 
 

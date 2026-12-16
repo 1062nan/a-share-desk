@@ -65,20 +65,24 @@ def retry(fn, tries=4, wait=3.0):
             last = e  # noqa: F841
 
 
-def fetch_calendar():
+def fetch_calendar(data_dir: Path | None = None):
     ak = _ak()
+    target = Path(data_dir) if data_dir is not None else DATA
+    target.mkdir(parents=True, exist_ok=True)
     cal = retry(lambda: ak.calendar_trade_date_hist_sina())
     cal["trade_date"] = pd.to_datetime(cal["trade_date"]).dt.strftime("%Y-%m-%d")
-    cal[["trade_date"]].to_csv(DATA / "calendar.csv", index=False)
+    cal[["trade_date"]].to_csv(target / "calendar.csv", index=False)
     return cal
 
 
-def fetch_benchmarks():
+def fetch_benchmarks(data_dir: Path | None = None):
     ak = _ak()
+    target = Path(data_dir) if data_dir is not None else DATA
+    target.mkdir(parents=True, exist_ok=True)
     for sym in BENCHMARKS:
         df = retry(lambda s=sym: ak.index_zh_daily_sina(symbol=s))
         df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-        df.to_csv(DATA / f"bench_{sym[2:]}.csv", index=False)
+        df.to_csv(target / f"bench_{sym[2:]}.csv", index=False)
 
 
 def _fetch_index_cons(ak, sym: str, source: str) -> pd.DataFrame:

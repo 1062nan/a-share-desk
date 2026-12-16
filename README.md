@@ -113,18 +113,21 @@ uv run python -m desk.jobs watch --force
 
 ## 五、部署到 Google Cloud
 
-### 方式 A：Google Cloud Shell 零账单立即跑（推荐先试）
+### 方式 A：Google Cloud Shell 零账单立即跑（推荐先试・无需手写 JSON）
 
 打开 [Google Cloud Shell](https://shell.cloud.google.com/)，把本项目传上去或克隆后运行：
 
 ```bash
 bash deploy/cloudshell_run.sh
-# 若在 paper/state/my_desk.json 中配置了个人自选与持仓，脚本会自动进入个人模式（~5-15秒仅拉关注个股），
-# 直接输出次日操作指导并在 8080 端口首页展示个人风控看板；每日收盘/盘前刷新行情：REFRESH_DATA=1 bash deploy/cloudshell_run.sh
-# 若需拉取沪深全市场研究池：UNIVERSE=all MODE=paper bash deploy/cloudshell_run.sh
+# 可选：若已在终端设置 GEMINI_API_KEY，网页上传截图可直接免填 Key；不设也可在网页填 Key 或用免 Key 文本粘贴
+# GEMINI_API_KEY="your-key" bash deploy/cloudshell_run.sh
+# 若要体验全市场/核心池纸面回测与研究台：UNIVERSE=core MODE=paper bash deploy/cloudshell_run.sh
 ```
 
-脚本会自动安装 `uv`、识别当前模式（有 `paper/state/my_desk.json` 自动只拉个股跑 `desk.personal`，否则拉 `core` 池跑 `desk.jobs`），并在 `8080` 端口启动只读看板；点击 Cloud Shell 右上角 **Web Preview → Preview on port 8080** 即可查看。
+脚本会自动安装 `uv` 并在 `8080` 端口启动个人交互工作台；点击 Cloud Shell 右上角 **Web Preview → Preview on port 8080**：
+- **首次打开（无需编写任何 JSON 文件）**：直接进入引导建仓页，支持 **拖入 / 选择 / `Ctrl+V` 粘贴同花顺或券商「持仓」截图（最多 5 张，多页自动去重、跳过 0 股清仓与非 A 股、按实时行情修正成本/现价顺序）**，或切到 **「粘贴文本 / 表格（免 Key）」** 导入后一键保存。
+- **保存后（约 5～15 秒）**：自动仅拉取您关注个股的日线与四大基准指数，刷新出 **15% 硬地板、2×ATR 止损防线、高相关冗余对与次日 P1–P4 操作指导清单**。
+- **日常每次交易后**：直接在看板顶部点 **「📸 上传截图更新持仓」**、**「✏️ 编辑持仓 / 自选」** 或 **「🔄 刷新行情与清单」**，全程在网页完成闭环。
 
 ### 方式 B：Google Cloud Run + Cloud Scheduler 全天候托管（合上电脑也自动跑）
 
@@ -145,7 +148,7 @@ GEMINI_API_KEY="your-key" bash deploy/deploy.sh YOUR_PROJECT_ID
    - `desk-night`：交易日 **18:30 北京时间**（`30 18 * * 1-5`）— 更新数据 → 撮合昨日提议 → 收盘估值 → 代码级熔断检查 → 研究监控 → 经风控墙生成明日提议
    - `desk-premarket`：交易日 **08:45 北京时间**（`45 8 * * 1-5`）— 生成盘前晨报
    - `desk-watch`：交易日盘中 **每 30 分钟**（`*/30 9-15 * * 1-5`）— 腾讯实时行情心跳与盘中回撤盯盘
-   - `desk-dashboard`：只读 HTTP 看板（默认需 IAM 鉴权，通过 `gcloud run services proxy desk-dashboard --region asia-east2 --port 8080` 本地安全预览；若需公网链接可设 `PUBLIC_DASHBOARD=1`）
+   - `desk-dashboard`：只读 HTTP 看板（默认关闭网页修改 `DESK_ENABLE_UI_WRITE=0` 且需 IAM 鉴权，通过 `gcloud run services proxy desk-dashboard --region asia-east2 --port 8080` 本地安全预览；若需公网链接可设 `PUBLIC_DASHBOARD=1`）
 4. **加速首次云端初始化（可选）**：可在运行 `deploy.sh` 之前先把本地拉好的 `data/` 同步到桶里，免去云端首跑 5 分钟拉数据：
    ```bash
    gcloud storage rsync -r data/ gs://YOUR_PROJECT_ID-ashare-desk/data/
@@ -173,13 +176,18 @@ chmod a-w risk/engine.py risk/limits.md
 
 如果你只做少数重点板块与几只持仓股、全部人工下单，不需要开启全市场纸面流水线或任何券商接口：
 
-1. 将匿名模板 [`desk/my_desk.example.json`](desk/my_desk.example.json) 复制到已被 `.gitignore` 永久排除的私有路径 `paper/state/my_desk.json`，填入你的关注板块、持仓代码/成本/股数与可用现金。
-2. 运行诊断生成实时风险报告、次日操作指导清单（`reports/my_action_plan.md`）、15% 回撤硬地板、2×ATR 止损位与同板块高相关冗余对：
+1. **网页端免 JSON 使用（推荐）**：在 Cloud Shell 或本机运行 `bash deploy/cloudshell_run.sh`（或直接运行 `uv run python desk/serve.py`）并打开网页，拖入/`Ctrl+V` 粘贴同花顺持仓截图，或粘贴文本/PC 表格，核对表格后点 **「确认保存并生成次日操作指导」** 即可自动维护被 `.gitignore` 隔离的 `paper/state/my_desk.json` 与 `reports/my_action_plan.md`。
+2. **命令行运行 / 离线批处理（可选）**：
    ```bash
+   # 从截图或文本解析校验（可配合 --offline）
+   uv run python -m desk.screenshot --image shot1.png shot2.png
+   uv run python -m desk.screenshot --text "平安银行 11.5 5000股；可用资金 10万"
+   # 基于已保存配置重算次日操作指导与风控报告
    uv run python -m desk.personal
    # 试算单笔新开仓建议股数（仅输出给人工参考）
-   uv run python -m desk.personal --size 300394 143.8 125.0 175.0
+   uv run python -m desk.personal --size 300750 210.0 195.0 235.0
    ```
-3. 在 Cloud Shell 中直接运行 `bash deploy/cloudshell_run.sh`（首次或需要更新收盘/盘前行情时加 `REFRESH_DATA=1`），会自动只拉取你配置的个股与四大基准指数，并在 `8080` 端口首页直接显示个人风控与次日操作清单（`/paper` 仍可查看通用纸面研究台）。
+3. 看板首页（`/` 或 `/my`）会自动展示次日 `P1–P4` 操作指导清单、减仓后预期结构与 2×ATR 防线（`/paper` 仍可查看通用纸面研究台）。
+
 
 

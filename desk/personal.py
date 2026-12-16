@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 import html
@@ -224,7 +225,64 @@ def _offline_indices(data_dir: Path) -> dict[str, Any]:
     return out
 
 
-def analyze_personal(cfg: dict[str, Any], data_dir: Path = DEFAULT_DATA, live: bool = True) -> dict[str, Any]:
+def ensure_personal_data(
+    cfg: dict[str, Any],
+    data_dir: Path = DEFAULT_DATA,
+    start: str = "2020-01-01",
+    refresh_existing: bool = False,
+    workers: int = 4,
+) -> dict[str, Any]:
+    """仅补全个人持仓与自选股所需的日线 CSV 与四大基准指数；全齐全且未要求强刷时零网络请求。"""
+    target = Path(data_dir)
+    codes = sorted({
+        str(x["code"]).strip().zfill(6)
+        for x in (cfg.get("holdings") or []) + (cfg.get("watchlist") or [])
+        if x.get("code")
+    })
+    cal_ok = (target / "calendar.csv").exists()
+    bench_ok = all((target / f"bench_{c}.csv").exists() for c in ("000300", "000905", "399006", "000688"))
+    missing_codes = [c for c in codes if refresh_existing or not (target / "daily" / f"{c}.csv").exists()]
+    skipped = [c for c in codes if c not in missing_codes]
+
+    if not (refresh_existing or not cal_ok or not bench_ok or missing_codes):
+        return {"fetched": [], "skipped": skipped, "errors": []}
+
+    from data import fetch as data_fetch
+
+    fetched: list[str] = []
+    errors: list[dict[str, str]] = []
+    if refresh_existing or not cal_ok:
+        data_fetch.fetch_calendar(target)
+    if refresh_existing or not bench_ok:
+        data_fetch.fetch_benchmarks(target)
+
+    if missing_codes:
+        end_str = datetime.now(TZ).strftime("%Y-%m-%d")
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(missing_codes)))) as ex:
+            futs = {
+                ex.submit(data_fetch.fetch_one, c, start, end_str, False, target): c
+                for c in missing_codes
+            }
+            for fut in as_completed(futs):
+                c = futs[fut]
+                try:
+                    res = fut.result()
+                    if res.get("status") == "ok":
+                        fetched.append(c)
+                    else:
+                        errors.append({"code": c, "error": str(res.get("status") or "no data")})
+                except Exception as exc:  # noqa: BLE001
+                    errors.append({"code": c, "error": repr(exc)[:180]})
+
+    return {"fetched": sorted(fetched), "skipped": skipped, "errors": errors}
+
+
+def analyze_personal(
+    cfg: dict[str, Any],
+    data_dir: Path = DEFAULT_DATA,
+    live: bool = True,
+    _cached_quotes: tuple[dict[str, Any], dict[str, Any], bool] | None = None,
+) -> dict[str, Any]:
     limits = parse_limits(cfg.get("limits"))
     cash = float(cfg.get("cash", 0.0))
     raw_holdings = [dict(h) for h in cfg.get("holdings") or []]
@@ -234,7 +292,9 @@ def analyze_personal(cfg: dict[str, Any], data_dir: Path = DEFAULT_DATA, live: b
     live_quotes: dict[str, Any] = {}
     indices: dict[str, Any] = {}
     quote_ok = False
-    if live and all_codes:
+    if _cached_quotes is not None:
+        live_quotes, indices, quote_ok = _cached_quotes
+    elif live and all_codes:
         try:
             live_quotes = jobs.tencent_quotes(all_codes)
             indices = jobs.tencent_index_quotes()
@@ -459,6 +519,130 @@ def analyze_personal(cfg: dict[str, Any], data_dir: Path = DEFAULT_DATA, live: b
     }
     rep["next_day_plan"] = build_next_day_plan(rep, limits, nxt_date)
     return rep
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def save_and_rebuild_personal(
+    cfg: dict[str, Any],
+    state_dir: Path = DEFAULT_STATE,
+    data_dir: Path = DEFAULT_DATA,
+    reports_dir: Path = DEFAULT_REPORTS,
+    refresh_history: bool = False,
+    reset_baseline: bool = False,
+    live: bool = True,
+) -> dict[str, Any]:
+    """校验并原子写入 paper/state/my_desk.json，增量补齐历史日线并重算次日操作指导与个人看板。"""
+    if not isinstance(cfg, dict):
+        raise ValueError("配置必须是 JSON 对象")
+
+    lim = parse_limits(cfg.get("limits"))
+    if not (0.01 <= lim.max_further_drawdown <= 0.50):
+        raise ValueError("最大再回撤上限应在 1% 到 50% 之间")
+    if not (1 <= lim.target_max_positions <= 20):
+        raise ValueError("目标持仓上限应在 1 到 20 只之间")
+
+    try:
+        cash = round(float(cfg.get("cash", 0.0)), 2)
+    except (TypeError, ValueError) as e:
+        raise ValueError("可用现金格式不正确") from e
+    if math.isnan(cash) or math.isinf(cash) or cash < 0:
+        raise ValueError("可用现金不能为负数")
+
+    seen_codes: set[str] = set()
+    clean_holdings: list[dict[str, Any]] = []
+    for idx, raw_h in enumerate(cfg.get("holdings") or [], 1):
+        code = str(raw_h.get("code") or "").strip().upper()
+        code = code.removeprefix("SH").removeprefix("SZ").removeprefix("BJ").lstrip(".")
+        if not (len(code) == 6 and code.isdigit() and ashare.board(code) != "unknown"):
+            raise ValueError(f"第 {idx} 行持仓代码无效：{raw_h.get('code') or '(空)'}（须为6位沪深A股代码）")
+        if code in seen_codes:
+            raise ValueError(f"持仓中存在重复股票代码：{code}")
+        seen_codes.add(code)
+        name = str(raw_h.get("name") or code).strip()
+        sector = str(raw_h.get("sector") or "未分类").strip() or "未分类"
+        try:
+            qty = int(raw_h.get("qty"))
+            cost = round(float(raw_h.get("cost")), 3)
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"{name}({code}) 的股数或成本格式有误") from e
+        if qty <= 0:
+            raise ValueError(f"{name}({code}) 持仓股数必须大于 0")
+        if math.isnan(cost) or math.isinf(cost) or cost <= 0:
+            raise ValueError(f"{name}({code}) 成本价必须大于 0")
+        clean_holdings.append({"code": code, "name": name, "sector": sector, "cost": cost, "qty": qty})
+
+    clean_watch: list[dict[str, Any]] = []
+    seen_watch: set[str] = set()
+    for idx, raw_w in enumerate(cfg.get("watchlist") or [], 1):
+        code = str(raw_w.get("code") or "").strip().upper()
+        code = code.removeprefix("SH").removeprefix("SZ").removeprefix("BJ").lstrip(".")
+        if not (len(code) == 6 and code.isdigit() and ashare.board(code) != "unknown"):
+            raise ValueError(f"第 {idx} 个自选股代码无效：{raw_w.get('code') or '(空)'}")
+        if code in seen_codes or code in seen_watch:
+            continue
+        seen_watch.add(code)
+        clean_watch.append({
+            "code": code,
+            "name": str(raw_w.get("name") or code).strip() or code,
+            "sector": str(raw_w.get("sector") or "自选").strip() or "自选",
+        })
+
+    if not clean_holdings and not clean_watch and cash <= 0:
+        raise ValueError("请至少保留一只持仓、自选股或填写可用现金")
+
+    state_path = Path(state_dir) / "my_desk.json"
+    prev_baseline = 0.0
+    if state_path.exists():
+        try:
+            prev_cfg = json.loads(state_path.read_text(encoding="utf-8"))
+            prev_baseline = float(prev_cfg.get("baseline_equity") or 0.0)
+        except Exception:  # noqa: BLE001
+            prev_baseline = 0.0
+
+    if reset_baseline:
+        baseline_val = 0.0
+    elif prev_baseline > 0:
+        baseline_val = prev_baseline
+    else:
+        raw_base = cfg.get("baseline_equity")
+        baseline_val = round(float(raw_base), 2) if raw_base and float(raw_base) > 0 else 0.0
+
+    clean_cfg: dict[str, Any] = {
+        "title": str(cfg.get("title") or "聚焦板块与持仓风控盯盘台").strip(),
+        "baseline_equity": baseline_val,
+        "cash": cash,
+        "limits": asdict(lim),
+        "holdings": clean_holdings,
+        "watchlist": clean_watch,
+    }
+
+    data_path = Path(data_dir)
+    rep_path = Path(reports_dir)
+    fetch_res = ensure_personal_data(clean_cfg, data_dir=data_path, refresh_existing=refresh_history)
+
+    missing_after = [
+        x["code"]
+        for x in clean_holdings + clean_watch
+        if not (data_path / "daily" / f"{x['code']}.csv").exists()
+    ]
+    if missing_after:
+        raise ValueError(f"未能获取到以下标的的历史日线，请核对代码或网络后重试：{', '.join(missing_after)}")
+
+    rep = analyze_personal(clean_cfg, data_dir=data_path, live=live)
+    if clean_cfg["baseline_equity"] <= 0:
+        clean_cfg["baseline_equity"] = float(rep["account"]["baseline_equity"])
+
+    _atomic_write_text(state_path, json.dumps(clean_cfg, ensure_ascii=False, indent=2) + "\n")
+    _atomic_write_text(rep_path / "my_desk.json", json.dumps(rep, ensure_ascii=False, indent=1))
+    _atomic_write_text(rep_path / "my_action_plan.md", render_action_plan_md(rep))
+    _atomic_write_text(rep_path / "my_dashboard.html", render_html(rep))
+    return {"config": clean_cfg, "report": rep, "fetch": fetch_res}
 
 
 def next_trading_date(data_dir: Path, as_of: str) -> str:
@@ -834,6 +1018,620 @@ def _cls(v: Any) -> str:
     return "up" if float(v) > 0 else "down"
 
 
+_WORKBENCH_CSS = r"""
+.wb-actions { display:none; flex-wrap:wrap; gap:8px; align-items:center; }
+.wb-btn { cursor:pointer; border:1px solid var(--border); background:var(--panel2); color:var(--text); border-radius:6px; padding:6px 11px; font-size:12px; font-weight:600; display:inline-flex; align-items:center; gap:5px; }
+.wb-btn:hover { border-color:#5b8def; color:#fff; }
+.wb-btn.primary { background:#2563eb; border-color:#3b82f6; color:#fff; }
+.wb-btn.primary:hover { background:#1d4ed8; }
+.wb-btn.success { background:#16a34a; border-color:#22c55e; color:#fff; }
+.wb-btn.success:hover { background:#15803d; }
+.wb-btn.danger-xs { padding:2px 7px; font-size:11px; color:#ff8589; border-color:rgba(229,72,77,.4); }
+.wb-btn:disabled { opacity:.55; cursor:wait; }
+.wb-modal { position:fixed; inset:0; background:rgba(7,10,15,.82); backdrop-filter:blur(3px); z-index:999; display:none; align-items:flex-start; justify-content:center; overflow-y:auto; padding:24px 12px; }
+.wb-modal.open { display:flex; }
+.wb-shell { width:100%; max-width:1120px; background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:18px; display:flex; flex-direction:column; gap:14px; }
+.wb-top { display:flex; justify-content:space-between; align-items:center; gap:10px; border-bottom:1px solid var(--border); padding-bottom:10px; }
+.wb-tabs { display:flex; gap:8px; flex-wrap:wrap; }
+.wb-tab { cursor:pointer; padding:7px 14px; border-radius:6px; border:1px solid var(--border); background:var(--panel2); color:var(--muted); font-size:12px; font-weight:600; }
+.wb-tab.active { background:#1f2f46; border-color:#5b8def; color:#fff; }
+.wb-pane { display:none; flex-direction:column; gap:10px; }
+.wb-pane.active { display:flex; }
+.wb-drop { border:2px dashed #3a4a63; border-radius:8px; padding:20px 14px; text-align:center; background:var(--panel2); cursor:pointer; transition:border-color .15s, background .15s; }
+.wb-drop.drag { border-color:#5b8def; background:rgba(91,141,239,.1); }
+.wb-thumbs { display:flex; flex-wrap:wrap; gap:10px; }
+.wb-thumb { position:relative; border:1px solid var(--border); border-radius:6px; padding:4px; background:#0b0f16; width:112px; }
+.wb-thumb img { width:102px; height:86px; object-fit:cover; border-radius:4px; display:block; }
+.wb-thumb button { position:absolute; top:-6px; right:-6px; width:20px; height:20px; border-radius:50%; border:1px solid var(--border); background:#1f2937; color:#fff; cursor:pointer; font-size:12px; line-height:18px; }
+.wb-row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; font-size:12px; }
+.wb-input, .wb-textarea, .wb-select { background:#0d1117; border:1px solid var(--border); color:var(--text); border-radius:5px; padding:6px 8px; font-size:12px; }
+.wb-input.code { width:78px; font-family:ui-monospace,monospace; }
+.wb-input.num { width:88px; text-align:right; font-family:ui-monospace,monospace; }
+.wb-textarea { width:100%; min-height:118px; font-family:ui-monospace,monospace; line-height:1.5; resize:vertical; }
+.wb-note { padding:9px 12px; border-radius:6px; font-size:12px; border:1px solid var(--border); background:var(--panel2); }
+.wb-note.warn { border-color:rgba(245,166,35,.55); background:rgba(245,166,35,.1); color:#ffd166; }
+.wb-note.err { border-color:rgba(229,72,77,.6); background:rgba(229,72,77,.12); color:#ff9498; }
+.wb-note.ok { border-color:rgba(48,164,108,.5); background:rgba(48,164,108,.1); color:#8de8b5; }
+.wb-grid-card { background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:12px; display:flex; flex-direction:column; gap:10px; }
+"""
+
+_WORKBENCH_HTML = r"""
+<datalist id="wb-sector-list">
+  <option value="国产替代"><option value="半导体芯片"><option value="人工智能">
+  <option value="光通信"><option value="新能源"><option value="航空装备">
+  <option value="金融"><option value="消费"><option value="待分类">
+</datalist>
+<div class="wb-shell" id="wb-shell">
+  __WORKBENCH_TOP__
+  <div class="wb-tabs">
+    <button type="button" class="wb-tab active" data-tab="screenshot" onclick="wbSwitchTab('screenshot')">📸 持仓截图识别（推荐）</button>
+    <button type="button" class="wb-tab" data-tab="text" onclick="wbSwitchTab('text')">📋 粘贴文本 / 表格（免 Key）</button>
+    <button type="button" class="wb-tab" data-tab="editor" onclick="wbSwitchTab('editor')">✏️ 手动增删与设置</button>
+  </div>
+
+  <div class="wb-pane active" id="wb-pane-screenshot">
+    <div class="wb-drop" id="wb-dropzone" onclick="document.getElementById('wb-file-input').click()">
+      <div><strong>点击选择、拖拽图片，或直接按 <kbd>Ctrl+V</kbd> / <kbd>⌘+V</kbd> 粘贴同花顺/券商「持仓」截图</strong></div>
+      <div class="small muted" style="margin-top:4px;">支持同时上传 1～5 张翻页截图（自动合并去重、跳过 0 股历史清仓与非 A 股、按实时行情修正「成本/现价」顺序）</div>
+      <input type="file" id="wb-file-input" accept="image/png,image/jpeg,image/webp" multiple style="display:none">
+    </div>
+    <div class="wb-thumbs" id="wb-thumbs"></div>
+    <div class="wb-row">
+      <label><input type="radio" name="wb-mode-img" value="replace" checked> 完整覆盖当前持仓（完整截屏推荐）</label>
+      <label><input type="radio" name="wb-mode-img" value="merge"> 增量合并（仅更新截出来的股票）</label>
+    </div>
+    <div class="wb-row" id="wb-key-box">
+      <span id="wb-env-key-badge" class="wb-note ok" style="display:none;padding:5px 10px;">✅ 服务端已配置 Gemini 视觉引擎（免填 Key，或右侧可选填临时 Key）</span>
+      <label class="small muted" id="wb-key-label">Gemini API Key：</label>
+      <input type="password" id="wb-api-key" class="wb-input" style="width:260px;" placeholder="AIza...（只在浏览器保留，绝不写入仓库）" autocomplete="off">
+      <label class="small muted"><input type="checkbox" id="wb-remember-key" checked> 在本机浏览器记住</label>
+      <span class="small muted">无 Key 可用左侧「粘贴文本 / 表格（免 Key）」</span>
+    </div>
+    <div class="wb-row">
+      <button type="button" class="wb-btn primary" id="wb-parse-img-btn" onclick="wbParseScreenshots()">✨ 开始智能识别并按实盘校验</button>
+      <span class="small muted" id="wb-img-status"></span>
+    </div>
+  </div>
+
+  <div class="wb-pane" id="wb-pane-text">
+    <div class="small muted">支持直接粘贴<strong>同花顺 / 券商 PC 端复制的持仓表格</strong>，或用中文逐行输入（代码/简称 + 成本 + 股数 + 可用现金，完全不需要 API Key）：</div>
+    <textarea class="wb-textarea" id="wb-text-input" placeholder="示例 1（中文自然行）：
+平安银行 11.50 5000股
+300750 宁德时代 成本210 500股
+可用资金 10万
+
+示例 2（粘贴同花顺 PC 导出的持仓表格）：含 证券代码、证券名称、股票余额、成本价、现价、市值 列"></textarea>
+    <div class="wb-row">
+      <label><input type="radio" name="wb-mode-txt" value="replace" checked> 完整覆盖当前持仓</label>
+      <label><input type="radio" name="wb-mode-txt" value="merge"> 增量合并</label>
+      <button type="button" class="wb-btn primary" id="wb-parse-txt-btn" onclick="wbParseText()">⚡ 免 Key 立即解析并校验</button>
+      <span class="small muted" id="wb-txt-status"></span>
+    </div>
+  </div>
+
+  <div class="wb-pane" id="wb-pane-editor">
+    <div class="wb-note ok">下方表格可直接增删改任意持仓、板块、可用现金、自选股与 15% 回撤基准；改完后点底部「确认保存并生成次日操作指导」即可生效。</div>
+  </div>
+
+  <div id="wb-alert-box" style="display:none;" class="wb-note"></div>
+
+  <div class="wb-grid-card" id="wb-confirm-card">
+    <div class="wb-row" style="justify-content:space-between;">
+      <strong>待确认账户与持仓明细（保存前均可逐格修改）</strong>
+      <span class="small muted" id="wb-count-badge">持仓 0 只 · 自选 0 只</span>
+    </div>
+    <div class="wb-row">
+      <label>可用现金(¥)：<input type="number" step="0.01" min="0" id="wb-cash" class="wb-input num" style="width:118px;" value="0"></label>
+      <label>最大再回撤(%)：<input type="number" step="1" min="1" max="50" id="wb-max-dd" class="wb-input num" style="width:66px;" value="15"></label>
+      <label>目标持仓上限(只)：<input type="number" step="1" min="1" max="20" id="wb-max-pos" class="wb-input num" style="width:62px;" value="4"></label>
+      <label class="small muted"><input type="checkbox" id="wb-refresh-hist"> 顺带强制刷新日线</label>
+      <label class="small muted"><input type="checkbox" id="wb-reset-base"> 以本次总权益重设回撤基准</label>
+    </div>
+
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr><th>校验</th><th>代码(6位)</th><th>名称</th><th>板块分类</th><th class="num">持仓股数</th><th class="num">成本价</th><th class="num">实盘参考价</th><th>操作</th></tr>
+        </thead>
+        <tbody id="wb-holdings-tbody"></tbody>
+      </table>
+    </div>
+
+    <div class="wb-row">
+      <input type="text" id="wb-add-holding-q" class="wb-input" style="width:210px;" placeholder="新增持仓：输入代码或简称（如 平安银行）">
+      <input type="text" id="wb-add-holding-sec" class="wb-input" list="wb-sector-list" style="width:120px;" placeholder="板块（可选）">
+      <button type="button" class="wb-btn" onclick="wbResolveAndAdd('holding')">🔍 匹配加入持仓</button>
+    </div>
+
+    <div style="border-top:1px solid var(--border); padding-top:10px;">
+      <div class="small muted" style="margin-bottom:6px;"><strong>重点自选观察（未持有）</strong></div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>代码(6位)</th><th>名称</th><th>板块分类</th><th>实盘参考价</th><th>操作</th></tr></thead>
+          <tbody id="wb-watchlist-tbody"></tbody>
+        </table>
+      </div>
+      <div class="wb-row" style="margin-top:8px;">
+        <input type="text" id="wb-add-watch-q" class="wb-input" style="width:210px;" placeholder="新增自选：输入代码或简称（如 600519）">
+        <input type="text" id="wb-add-watch-sec" class="wb-input" list="wb-sector-list" style="width:120px;" placeholder="板块（可选）">
+        <button type="button" class="wb-btn" onclick="wbResolveAndAdd('watch')">➕ 加入自选</button>
+      </div>
+    </div>
+
+    <div class="wb-row" style="justify-content:flex-end; border-top:1px solid var(--border); padding-top:10px;">
+      __CANCEL_BTN__
+      <button type="button" class="wb-btn success" id="wb-save-btn" onclick="wbSaveDesk()">✅ 确认保存并生成次日操作指导</button>
+    </div>
+  </div>
+</div>
+"""
+
+_WORKBENCH_JS = r"""
+<script>
+(function(){
+  const WB_STANDALONE = __STANDALONE__;
+  let wbState = { ui_write_enabled: false, has_env_gemini_key: __HAS_ENV_KEY__, config: null };
+  let wbImages = [];
+  let wbHoldings = [];
+  let wbWatchlist = [];
+  let wbExtraLimits = { risk_per_trade: 0.015, max_single_name: 0.30, min_reward: 1.5, allow_chinext: true, allow_star: true, allow_bse: false, allow_st: false };
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
+
+  function showAlert(msg, kind) {
+    const box = document.getElementById('wb-alert-box');
+    if (!box) return;
+    if (!msg) { box.style.display = 'none'; box.innerHTML = ''; return; }
+    box.className = 'wb-note ' + (kind || 'warn');
+    box.innerHTML = msg;
+    box.style.display = 'block';
+  }
+
+  function loadStoredKey() {
+    const inp = document.getElementById('wb-api-key');
+    if (!inp) return;
+    try {
+      const saved = localStorage.getItem('ashare_desk_gemini_key');
+      if (saved) inp.value = saved;
+    } catch (_) {}
+  }
+
+  function persistKeyIfNeeded() {
+    const inp = document.getElementById('wb-api-key');
+    const chk = document.getElementById('wb-remember-key');
+    if (!inp || !chk) return;
+    try {
+      if (chk.checked && inp.value.trim()) {
+        localStorage.setItem('ashare_desk_gemini_key', inp.value.trim());
+      } else if (!chk.checked) {
+        localStorage.removeItem('ashare_desk_gemini_key');
+      }
+    } catch (_) {}
+  }
+
+  function renderThumbs() {
+    const box = document.getElementById('wb-thumbs');
+    if (!box) return;
+    box.innerHTML = wbImages.map((im, i) => (
+      `<div class="wb-thumb"><img src="${im.previewUrl}" alt="img"><button type="button" onclick="wbRemoveImg(${i})">×</button><div class="small muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(im.name)}</div></div>`
+    )).join('');
+  }
+
+  window.wbRemoveImg = function(idx) {
+    wbImages.splice(idx, 1);
+    renderThumbs();
+  };
+
+  function addImageFile(file) {
+    if (!file || !file.type || !file.type.startsWith('image/')) return;
+    if (wbImages.length >= 5) { showAlert('单次最多上传 5 张截图。', 'warn'); return; }
+    const reader = new FileReader();
+    reader.onload = function(ev) {
+      const dataUrl = String(ev.target.result || '');
+      const comma = dataUrl.indexOf(',');
+      if (comma < 0) return;
+      wbImages.push({
+        name: file.name || ('pasted-' + (wbImages.length + 1) + '.png'),
+        mime_type: file.type === 'image/jpg' ? 'image/jpeg' : file.type,
+        data_base64: dataUrl.slice(comma + 1),
+        previewUrl: dataUrl,
+      });
+      renderThumbs();
+      showAlert('', 'ok');
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function renderTables() {
+    const hb = document.getElementById('wb-holdings-tbody');
+    const wb = document.getElementById('wb-watchlist-tbody');
+    if (hb) {
+      hb.innerHTML = wbHoldings.map((h, i) => {
+        const badge = h.warnings && h.warnings.length
+          ? `<span class="tag warn-tag" title="${esc(h.warnings.join('；'))}">⚠️ ${esc(h.warnings[0])}</span>`
+          : `<span class="tag" style="color:#8de8b5;border-color:rgba(48,164,108,.45)">✅ 正常</span>`;
+        const refPx = h.live_price != null ? Number(h.live_price).toFixed(2) : (h.current_price != null ? Number(h.current_price).toFixed(2) : '—');
+        return `<tr>
+          <td>${badge}</td>
+          <td><input class="wb-input code" value="${esc(h.code)}" oninput="wbUpdateHolding(${i},'code',this.value)"></td>
+          <td><input class="wb-input" style="width:92px;" value="${esc(h.name)}" oninput="wbUpdateHolding(${i},'name',this.value)"></td>
+          <td><input class="wb-input" list="wb-sector-list" style="width:110px;" value="${esc(h.sector || '待分类')}" oninput="wbUpdateHolding(${i},'sector',this.value)"></td>
+          <td class="num"><input type="number" min="1" step="1" class="wb-input num" value="${esc(h.qty)}" oninput="wbUpdateHolding(${i},'qty',Number(this.value))"></td>
+          <td class="num"><input type="number" min="0.001" step="0.001" class="wb-input num" value="${esc(h.cost)}" oninput="wbUpdateHolding(${i},'cost',Number(this.value))"></td>
+          <td class="num mono muted">${esc(refPx)}</td>
+          <td><button type="button" class="wb-btn danger-xs" onclick="wbDelHolding(${i})">删</button></td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="8" class="muted">暂无持仓（可通过上方截图识别、文本粘贴或下方搜索添加）</td></tr>';
+    }
+    if (wb) {
+      wb.innerHTML = wbWatchlist.map((w, i) => {
+        const refPx = w.live_price != null ? Number(w.live_price).toFixed(2) : '—';
+        return `<tr>
+          <td><input class="wb-input code" value="${esc(w.code)}" oninput="wbUpdateWatch(${i},'code',this.value)"></td>
+          <td><input class="wb-input" style="width:96px;" value="${esc(w.name)}" oninput="wbUpdateWatch(${i},'name',this.value)"></td>
+          <td><input class="wb-input" list="wb-sector-list" style="width:115px;" value="${esc(w.sector || '自选')}" oninput="wbUpdateWatch(${i},'sector',this.value)"></td>
+          <td class="num mono muted">${esc(refPx)}</td>
+          <td><button type="button" class="wb-btn danger-xs" onclick="wbDelWatch(${i})">删</button></td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="5" class="muted">暂无自选股</td></tr>';
+    }
+    const cnt = document.getElementById('wb-count-badge');
+    if (cnt) cnt.textContent = `持仓 ${wbHoldings.length} 只 · 自选 ${wbWatchlist.length} 只`;
+  }
+
+  window.wbUpdateHolding = function(i, k, v) { if (wbHoldings[i]) wbHoldings[i][k] = v; };
+  window.wbDelHolding = function(i) { wbHoldings.splice(i, 1); renderTables(); };
+  window.wbUpdateWatch = function(i, k, v) { if (wbWatchlist[i]) wbWatchlist[i][k] = v; };
+  window.wbDelWatch = function(i) { wbWatchlist.splice(i, 1); renderTables(); };
+
+  window.wbSwitchTab = function(tab) {
+    document.querySelectorAll('.wb-tab').forEach(el => el.classList.toggle('active', el.dataset.tab === tab));
+    document.querySelectorAll('.wb-pane').forEach(el => el.classList.toggle('active', el.id === 'wb-pane-' + tab));
+  };
+
+  function populateFromConfig(cfg) {
+    if (!cfg) return;
+    wbHoldings = (cfg.holdings || []).map(h => ({ ...h, warnings: [] }));
+    wbWatchlist = (cfg.watchlist || []).map(w => ({ ...w }));
+    const lim = cfg.limits || {};
+    wbExtraLimits = {
+      risk_per_trade: lim.risk_per_trade != null ? lim.risk_per_trade : 0.015,
+      max_single_name: lim.max_single_name != null ? lim.max_single_name : 0.30,
+      min_reward: lim.min_reward != null ? lim.min_reward : 1.5,
+      allow_chinext: lim.allow_chinext !== false,
+      allow_star: lim.allow_star !== false,
+      allow_bse: Boolean(lim.allow_bse),
+      allow_st: Boolean(lim.allow_st),
+    };
+    const cInp = document.getElementById('wb-cash');
+    if (cInp) cInp.value = cfg.cash != null ? cfg.cash : 0;
+    const ddInp = document.getElementById('wb-max-dd');
+    if (ddInp && lim.max_further_drawdown != null) ddInp.value = Math.round(lim.max_further_drawdown * 100);
+    const mpInp = document.getElementById('wb-max-pos');
+    if (mpInp && lim.target_max_positions != null) mpInp.value = lim.target_max_positions;
+    renderTables();
+  }
+
+  function applyParseResult(data) {
+    wbHoldings = (data.holdings || []).map(h => ({ ...h }));
+    if (Array.isArray(data.watchlist) && data.watchlist.length) {
+      wbWatchlist = data.watchlist.map(w => ({ ...w }));
+    }
+    const cInp = document.getElementById('wb-cash');
+    if (cInp && data.cash != null) cInp.value = data.cash;
+    renderTables();
+
+    const msgs = [];
+    (data.warnings || []).forEach(w => msgs.push('⚠️ ' + esc(w)));
+    (data.skipped || []).forEach(s => msgs.push(`ℹ️ 已过滤 ${esc(s.name || s.code)}：${esc(s.reason)}`));
+    (data.notes || []).forEach(n => msgs.push('📝 ' + esc(n)));
+    const headerMsg = `<strong>识别完成（${esc(data.engine || 'parser')}）：共 ${wbHoldings.length} 只有效持仓，可用资金 ¥${Number(data.cash || 0).toLocaleString()}</strong>`;
+    showAlert(headerMsg + (msgs.length ? '<div style="margin-top:4px;">' + msgs.join('<br>') + '</div>' : ''), (data.warnings && data.warnings.length) ? 'warn' : 'ok');
+    document.getElementById('wb-confirm-card')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  window.wbOpenModal = function(tab) {
+    const modal = document.getElementById('wb-modal');
+    if (!modal) return;
+    if (wbState.config && wbHoldings.length === 0 && wbWatchlist.length === 0) {
+      populateFromConfig(wbState.config);
+    }
+    showAlert('', 'ok');
+    modal.classList.add('open');
+    wbSwitchTab(tab || 'screenshot');
+  };
+
+  window.wbCloseModal = function() {
+    document.getElementById('wb-modal')?.classList.remove('open');
+  };
+
+  window.wbParseScreenshots = async function() {
+    if (!wbImages.length) { showAlert('请先拖入、选择或 Ctrl+V 粘贴至少 1 张持仓截图。', 'err'); return; }
+    persistKeyIfNeeded();
+    const btn = document.getElementById('wb-parse-img-btn');
+    const st = document.getElementById('wb-img-status');
+    const mode = document.querySelector('input[name="wb-mode-img"]:checked')?.value || 'replace';
+    const apiKey = (document.getElementById('wb-api-key')?.value || '').trim();
+    btn.disabled = true; st.textContent = `正在上传并识别 ${wbImages.length} 张截图 + 按实盘校验...`;
+    showAlert('', 'ok');
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (apiKey) headers['X-Gemini-Api-Key'] = apiKey;
+      const r = await fetch('/api/personal/parse-screenshot', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ images: wbImages.map(({name, mime_type, data_base64}) => ({name, mime_type, data_base64})), mode }),
+      });
+      const res = await r.json();
+      if (!r.ok || !res.ok) throw new Error(res.error || '截图识别失败');
+      applyParseResult(res);
+      st.textContent = '识别完成，请在下方确认表复核后点击保存';
+    } catch (e) {
+      showAlert(esc(e.message || String(e)), 'err');
+      st.textContent = '';
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  window.wbParseText = async function() {
+    const txt = (document.getElementById('wb-text-input')?.value || '').trim();
+    if (!txt) { showAlert('请先粘贴持仓文本或同花顺导出表格。', 'err'); return; }
+    const btn = document.getElementById('wb-parse-txt-btn');
+    const st = document.getElementById('wb-txt-status');
+    const mode = document.querySelector('input[name="wb-mode-txt"]:checked')?.value || 'replace';
+    btn.disabled = true; st.textContent = '正在解析代码并校验...';
+    showAlert('', 'ok');
+    try {
+      const r = await fetch('/api/personal/parse-text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: txt, mode }),
+      });
+      const res = await r.json();
+      if (!r.ok || !res.ok) throw new Error(res.error || '文本解析失败');
+      applyParseResult(res);
+      st.textContent = '解析完成，请在下方确认表复核后保存';
+    } catch (e) {
+      showAlert(esc(e.message || String(e)), 'err');
+      st.textContent = '';
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  window.wbResolveAndAdd = async function(kind) {
+    const qEl = document.getElementById(kind === 'holding' ? 'wb-add-holding-q' : 'wb-add-watch-q');
+    const sEl = document.getElementById(kind === 'holding' ? 'wb-add-holding-sec' : 'wb-add-watch-sec');
+    const q = (qEl?.value || '').trim();
+    const sec = (sEl?.value || '').trim();
+    if (!q) return;
+    try {
+      const r = await fetch('/api/personal/resolve?q=' + encodeURIComponent(q));
+      const res = await r.json();
+      if (!r.ok || !res.ok || !res.item || !res.item.code || res.item.board === 'unknown') {
+        throw new Error((res.item && res.item.warning) || res.error || '未能匹配到沪深A股代码');
+      }
+      const it = res.item;
+      if (kind === 'holding') {
+        if (wbHoldings.some(h => h.code === it.code)) throw new Error(`${it.name}(${it.code}) 已在持仓表中`);
+        const px = it.live_price || 10.0;
+        wbHoldings.push({ code: it.code, name: it.name, sector: sec || '待分类', qty: it.board === 'star' ? 200 : 100, cost: px, live_price: it.live_price, warnings: ['请确认实际股数与成本'] });
+      } else {
+        if (wbWatchlist.some(w => w.code === it.code)) throw new Error(`${it.name}(${it.code}) 已在自选列表中`);
+        wbWatchlist.push({ code: it.code, name: it.name, sector: sec || '自选', live_price: it.live_price });
+      }
+      qEl.value = '';
+      if (it.warning) showAlert('⚠️ ' + esc(it.warning), 'warn');
+      renderTables();
+    } catch (e) {
+      showAlert(esc(e.message || String(e)), 'err');
+    }
+  };
+
+  window.wbSaveDesk = async function() {
+    const btn = document.getElementById('wb-save-btn');
+    const cash = Number(document.getElementById('wb-cash')?.value || 0);
+    const maxDd = Number(document.getElementById('wb-max-dd')?.value || 15) / 100.0;
+    const maxPos = Number(document.getElementById('wb-max-pos')?.value || 4);
+    const refreshHist = Boolean(document.getElementById('wb-refresh-hist')?.checked);
+    const resetBase = Boolean(document.getElementById('wb-reset-base')?.checked);
+
+    const payload = {
+      config: {
+        title: (wbState.config && wbState.config.title) || '聚焦板块与持仓风控盯盘台',
+        cash,
+        limits: { ...wbExtraLimits, max_further_drawdown: maxDd, target_max_positions: maxPos },
+        holdings: wbHoldings.map(h => ({ code: String(h.code || '').trim(), name: String(h.name || '').trim(), sector: String(h.sector || '未分类').trim(), qty: Number(h.qty), cost: Number(h.cost) })),
+        watchlist: wbWatchlist.map(w => ({ code: String(w.code || '').trim(), name: String(w.name || '').trim(), sector: String(w.sector || '自选').trim() })),
+      },
+      refresh_history: refreshHist,
+      reset_baseline: resetBase,
+    };
+    btn.disabled = true;
+    const prevTxt = btn.textContent;
+    btn.textContent = '⏳ 正在拉取日线并重算次日操作指导...';
+    showAlert('正在验证持仓、补齐个股日线并重算次日操作清单，首次添加新股票约需 5～15 秒...', 'ok');
+    try {
+      const r = await fetch('/api/personal/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const res = await r.json();
+      if (!r.ok || !res.ok) throw new Error(res.error || '保存失败');
+      window.location.href = (res.redirect || '/my') + '?t=' + Date.now();
+    } catch (e) {
+      showAlert(esc(e.message || String(e)), 'err');
+      btn.disabled = false;
+      btn.textContent = prevTxt;
+    }
+  };
+
+  window.wbRefreshNow = async function(btnEl) {
+    if (btnEl) btnEl.disabled = true;
+    try {
+      const r = await fetch('/api/personal/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_history: false }),
+      });
+      const res = await r.json();
+      if (!r.ok || !res.ok) throw new Error(res.error || '刷新失败');
+      window.location.href = '/my?t=' + Date.now();
+    } catch (e) {
+      alert('刷新失败：' + (e.message || String(e)));
+      if (btnEl) btnEl.disabled = false;
+    }
+  };
+
+  window.wbCopyPlan = function(btnEl) {
+    const el = document.getElementById('action-plan-md-data');
+    if (!el) return;
+    let md = '';
+    try { md = JSON.parse(el.textContent || '""'); } catch (_) { md = el.textContent || ''; }
+    if (!md) return;
+    const done = () => {
+      if (!btnEl) return;
+      const old = btnEl.textContent;
+      btnEl.textContent = '✅ 已复制清单';
+      setTimeout(() => { btnEl.textContent = old; }, 1800);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(md).then(done).catch(() => {});
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = md; document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); done(); } catch (_) {}
+      document.body.removeChild(ta);
+    }
+  };
+
+  function bindEvents() {
+    loadStoredKey();
+    const inp = document.getElementById('wb-file-input');
+    const dz = document.getElementById('wb-dropzone');
+    if (inp) {
+      inp.addEventListener('change', () => { Array.from(inp.files || []).forEach(addImageFile); inp.value = ''; });
+    }
+    if (dz) {
+      dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag'); });
+      dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
+      dz.addEventListener('drop', e => {
+        e.preventDefault(); dz.classList.remove('drag');
+        Array.from(e.dataTransfer?.files || []).forEach(addImageFile);
+      });
+    }
+    document.addEventListener('paste', e => {
+      const modalOpen = WB_STANDALONE || document.getElementById('wb-modal')?.classList.contains('open');
+      if (!modalOpen) return;
+      const items = e.clipboardData?.items || [];
+      let foundImg = false;
+      for (const it of items) {
+        if (it.type && it.type.startsWith('image/')) {
+          const f = it.getAsFile();
+          if (f) { addImageFile(f); foundImg = true; }
+        }
+      }
+      if (foundImg) { e.preventDefault(); wbSwitchTab('screenshot'); }
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && !WB_STANDALONE) wbCloseModal();
+    });
+  }
+
+  async function init() {
+    bindEvents();
+    if (wbState.has_env_gemini_key) {
+      const b = document.getElementById('wb-env-key-badge');
+      if (b) b.style.display = 'inline-block';
+    }
+    try {
+      const r = await fetch('/api/personal/state', { cache: 'no-store' });
+      if (!r.ok) return;
+      wbState = await r.json();
+      if (wbState.ui_write_enabled) {
+        const bar = document.getElementById('wb-toolbar');
+        if (bar) bar.style.display = 'flex';
+      }
+      if (wbState.has_env_gemini_key) {
+        const b = document.getElementById('wb-env-key-badge');
+        if (b) b.style.display = 'inline-block';
+      }
+      if (wbState.config) {
+        populateFromConfig(wbState.config);
+      } else {
+        renderTables();
+      }
+    } catch (_) {}
+  }
+
+  init();
+})();
+</script>
+"""
+
+
+def _workbench_assets(standalone: bool = False, has_env_key: bool = False) -> tuple[str, str, str]:
+    top = (
+        '<div><strong style="font-size:15px;">导入或更新个人持仓与自选</strong></div>'
+        '<div class="small muted">第1步：截图/文本导入 → 第2步：核对表格 → 第3步：保存生效</div>'
+        if standalone
+        else '<div><strong style="font-size:15px;">持仓截图更新与自选管理</strong></div>'
+        '<button type="button" class="wb-btn" onclick="wbCloseModal()">关闭 ✕</button>'
+    )
+    top_wrap = f'<div class="wb-top">{top}</div>'
+    cancel_btn = "" if standalone else '<button type="button" class="wb-btn" onclick="wbCloseModal()">取消</button>'
+    body = _WORKBENCH_HTML.replace("__WORKBENCH_TOP__", top_wrap).replace("__CANCEL_BTN__", cancel_btn)
+    js = _WORKBENCH_JS.replace("__STANDALONE__", "true" if standalone else "false").replace("__HAS_ENV_KEY__", "true" if has_env_key else "false")
+    return _WORKBENCH_CSS, body, js
+
+
+def render_setup_html(has_env_key: bool = False) -> str:
+    """首次未配置 my_desk.json 时直接展示在 `/` 的零 JSON 引导建仓工作台。"""
+    wb_css, wb_body, wb_js = _workbench_assets(standalone=True, has_env_key=has_env_key)
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>初始化您的 A 股交易台（免写 JSON）</title>
+<style>
+:root {{ --bg:#0d1117; --panel:#141a23; --panel2:#19212c; --border:#242d3c; --text:#e6edf5; --muted:#8b95a7; --up:#e5484d; --down:#30a46c; }}
+* {{ box-sizing:border-box; }}
+body {{ margin:0; background:var(--bg); color:var(--text); font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; }}
+.wrap {{ max-width:1160px; margin:0 auto; padding:18px 16px; display:flex; flex-direction:column; gap:14px; }}
+header {{ background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; }}
+h1 {{ margin:0; font-size:19px; }}
+a {{ color:#8ab4f8; text-decoration:none; }} a:hover {{ text-decoration:underline; }}
+.tbl-wrap {{ overflow-x:auto; }}
+table {{ width:100%; border-collapse:collapse; font-size:12px; white-space:nowrap; }}
+th, td {{ padding:6px 8px; border-bottom:1px solid var(--border); text-align:left; vertical-align:middle; }}
+th {{ color:var(--muted); background:var(--panel2); }}
+.num, th.num {{ text-align:right; }} .mono {{ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }}
+.muted {{ color:var(--muted); }} .small {{ font-size:11px; }}
+.tag {{ display:inline-block; padding:1px 6px; border-radius:4px; font-size:11px; background:var(--panel2); border:1px solid var(--border); }}
+.warn-tag {{ border-color:rgba(245,166,35,.5); color:#f7b955; }}
+{wb_css}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>欢迎使用 A 股个人持仓风控与次日操作台</h1>
+      <div class="small muted">无需手动编写 JSON、无需跑命令行：直接上传同花顺持仓截图或粘贴文本，即刻自动补齐日线并生成 15% 硬地板、2×ATR 止损线与次日操作指导清单。</div>
+    </div>
+    <div class="small muted"><a href="/paper">查看通用纸面研究台 →</a></div>
+  </header>
+  {wb_body}
+</div>
+{wb_js}
+</body>
+</html>"""
+
+
 def render_html(rep: dict[str, Any]) -> str:
     acc = rep.get("account") or {}
     lim = rep.get("limits") or {}
@@ -844,6 +1642,8 @@ def render_html(rep: dict[str, Any]) -> str:
     pairs = rep.get("redundant_pairs") or []
     plan = rep.get("next_day_plan") or {}
     after = plan.get("after_priority_1_2") or {}
+    wb_css, wb_body, wb_js = _workbench_assets(standalone=False)
+    action_md_json = json.dumps(render_action_plan_md(rep), ensure_ascii=False).replace("</", "<\\/")
 
     idx_cards = "".join(
         f"<div class='idx-item'><span>{_esc((indices.get(k) or {}).get('name', lbl))} "
@@ -953,14 +1753,26 @@ th {{ color:var(--muted); background:var(--panel2); }}
 .p-hold {{ border-color:rgba(91,141,239,.6); color:#8ab4f8; }}
 .p-watch {{ border-color:var(--border); color:var(--muted); }}
 ul {{ margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:12px; }}
-@media (max-width:900px) {{ .cards, .idx-bar {{ grid-template-columns:1fr; }} }}
+.head-right {{ display:flex; flex-direction:column; align-items:flex-end; gap:8px; }}
+@media (max-width:900px) {{ .cards, .idx-bar {{ grid-template-columns:1fr; }} .head-right {{ align-items:flex-start; }} }}
+{wb_css}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <div><h1>{_esc(rep.get('title'))}</h1><div class="small muted">纯本地私有盯盘（.gitignore 隔离，不上传 GitHub） · <a href="/paper">查看通用纸面研究台</a></div></div>
-    <div class="small muted mono">下一交易日: {_esc(rep.get('next_trade_date'))} · 模式: {_esc(rep.get('mode'))} · {_esc(rep.get('generated_at'))}</div>
+    <div class="head-right">
+      <div class="wb-row">
+        <button type="button" class="wb-btn" onclick="wbCopyPlan(this)">📋 复制操作清单</button>
+        <div class="wb-actions" id="wb-toolbar">
+          <button type="button" class="wb-btn primary" onclick="wbOpenModal('screenshot')">📸 上传截图更新持仓</button>
+          <button type="button" class="wb-btn" onclick="wbOpenModal('editor')">✏️ 编辑持仓 / 自选</button>
+          <button type="button" class="wb-btn" onclick="wbRefreshNow(this)">🔄 刷新行情与清单</button>
+        </div>
+      </div>
+      <div class="small muted mono">下一交易日: {_esc(rep.get('next_trade_date'))} · 模式: {_esc(rep.get('mode'))} · {_esc(rep.get('generated_at'))}</div>
+    </div>
   </header>
   {banner}
   <section class="panel">
@@ -997,6 +1809,9 @@ ul {{ margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:12px; }}
     <th>标的 A</th><th>标的 B</th><th>所属方向</th><th class="num">日收益相关</th><th class="num">重叠交易日</th><th>关系</th>
   </tr></thead><tbody>{pair_rows}</tbody></table></div></section>
 </div>
+<div class="wb-modal" id="wb-modal">{wb_body}</div>
+<script type="application/json" id="action-plan-md-data">{action_md_json}</script>
+{wb_js}
 </body>
 </html>"""
 
