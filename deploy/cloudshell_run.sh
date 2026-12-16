@@ -58,6 +58,10 @@ if [[ -f "$PIDFILE" ]]; then
   fi
   rm -f "$PIDFILE"
 fi
+if command -v pkill >/dev/null 2>&1; then
+  pkill -f "python.*desk/serve\.py" 2>/dev/null || true
+  sleep 0.5
+fi
 
 # 启动前先同步一次最新 GitHub 代码（仅在已跟踪文件干净时生效，私有 paper/ 与 reports/ 绝不受影响）
 if [[ "$AUTO_UPDATE" == "1" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then

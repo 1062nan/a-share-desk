@@ -1699,9 +1699,15 @@ _WORKBENCH_JS = r"""
         const bar = document.getElementById('wb-toolbar');
         if (bar) bar.style.display = 'flex';
       }
-      if (wbState.git_commit) {
+      if (wbState.git_commit || wbState.vision_model) {
         const vb = document.getElementById('wb-ver-badge');
-        if (vb) { vb.textContent = '代码 ' + wbState.git_commit; vb.style.display = 'inline-block'; }
+        if (vb) {
+          const parts = [];
+          if (wbState.git_commit) parts.push('代码 ' + wbState.git_commit);
+          if (wbState.vision_model) parts.push(wbState.vision_model);
+          vb.textContent = parts.join(' · ');
+          vb.style.display = 'inline-block';
+        }
       }
       if (wbState.has_env_gemini_key) {
         const b = document.getElementById('wb-env-key-badge');
@@ -1770,7 +1776,7 @@ th {{ color:var(--muted); background:var(--panel2); }}
       <h1>欢迎使用 A 股个人持仓风控与次日操作台</h1>
       <div class="small muted">无需手动编写 JSON、无需跑命令行：直接上传同花顺持仓截图或粘贴文本，即刻自动补齐日线并生成 15% 硬地板、2×ATR 止损线与次日操作指导清单。</div>
     </div>
-    <div class="small muted"><a href="/paper">查看通用纸面研究台 →</a></div>
+    <div class="small muted"><span id="wb-ver-badge" class="tag mono muted" style="display:none;margin-right:8px;"></span><a href="/paper">查看通用纸面研究台 →</a></div>
   </header>
   {wb_body}
 </div>
