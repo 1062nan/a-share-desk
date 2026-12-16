@@ -666,6 +666,8 @@ def _sanitized_gemini_error(exc: Exception, key: str) -> str:
         return "Gemini API Key 无效或无权访问视觉模型，请核对 Key 是否正确（也可切到「粘贴文本」免 Key 导入）。"
     if "429" in low or "quota" in low or "resource_exhausted" in low:
         return "Gemini API 配额或频率暂时受限，请稍等几秒重试，或临时使用「粘贴文本」免 Key 导入。"
+    if "503" in low or "unavailable" in low or "high demand" in low or "overloaded" in low:
+        return "Gemini 服务端暂时高负载拥堵（503），已尝试自动切换备用模型仍拥堵，请 5～10 秒后重试（或临时用「粘贴文本」免 Key 导入）。"
     return f"Gemini 视觉识别请求失败：{msg[:220]}"
 
 
@@ -691,6 +693,11 @@ def _is_model_unavailable_error(exc: Exception) -> bool:
         or "no longer available" in low
         or "limit: 0" in low
         or ("free_tier" in low and "429" in low)
+        or "503" in low
+        or "unavailable" in low
+        or "high demand" in low
+        or "overloaded" in low
+        or "deadline_exceeded" in low
     )
 
 

@@ -1118,6 +1118,36 @@ def test_screenshot_gemini_404_auto_discovery_and_v1beta_fallback(tmp_path, monk
     assert "gemini-3.5-flash-lite" in str(res_c.get("engine", ""))
     assert case_c_calls[:2] == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
 
+    # Case D: gemini-3.8-flash hits 503 UNAVAILABLE high demand; fails over to gemini-3.5-flash-lite
+    case_d_calls: list[str] = []
+
+    class _ClientCaseD:
+        def __init__(self, api_key=None, http_options=None, **kwargs):
+            self.models = self
+
+        def list(self):
+            return []
+
+        def generate_content(self, model=None, contents=None, config=None, **kwargs):
+            m = str(model or "").removeprefix("models/")
+            case_d_calls.append(m)
+            if m == "gemini-3.5-flash-lite":
+                return _FakeResp(valid_payload)
+            raise Exception(
+                "503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand.', 'status': 'UNAVAILABLE'}}"
+            )
+
+    fake_genai_mod.Client = _ClientCaseD
+    res_d = parse_screenshots_gemini(
+        sample_imgs,
+        api_key="test-fake-key",
+        data_dir=tmp_path,
+        live=False,
+    )
+    assert res_d.get("ok") is True
+    assert "gemini-3.5-flash-lite" in str(res_d.get("engine", ""))
+    assert case_d_calls[:2] == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+
 
 def test_wecom_notify_format_validation_and_split(tmp_path, monkeypatch):
     from desk.notify import (
