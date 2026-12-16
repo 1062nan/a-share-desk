@@ -282,6 +282,7 @@ def analyze_personal(
     data_dir: Path = DEFAULT_DATA,
     live: bool = True,
     _cached_quotes: tuple[dict[str, Any], dict[str, Any], bool] | None = None,
+    live_quotes: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     limits = parse_limits(cfg.get("limits"))
     cash = float(cfg.get("cash", 0.0))
@@ -289,11 +290,20 @@ def analyze_personal(
     raw_watch = [dict(w) for w in cfg.get("watchlist") or []]
     all_codes = sorted({str(x["code"]).zfill(6) for x in raw_holdings + raw_watch})
 
-    live_quotes: dict[str, Any] = {}
+    ext_quotes = live_quotes
+    live_quotes = {}
     indices: dict[str, Any] = {}
     quote_ok = False
     if _cached_quotes is not None:
         live_quotes, indices, quote_ok = _cached_quotes
+    elif ext_quotes is not None:
+        live_quotes = ext_quotes
+        quote_ok = bool(live_quotes)
+        if live:
+            try:
+                indices = jobs.tencent_index_quotes()
+            except Exception:  # noqa: BLE001
+                indices = {}
     elif live and all_codes:
         try:
             live_quotes = jobs.tencent_quotes(all_codes)
@@ -600,12 +610,15 @@ def save_and_rebuild_personal(
     state_path = Path(state_dir) / "my_desk.json"
     prev_baseline = 0.0
     prev_notify: dict[str, Any] = {}
+    prev_monitor: dict[str, Any] = {}
     if state_path.exists():
         try:
             prev_cfg = json.loads(state_path.read_text(encoding="utf-8"))
             prev_baseline = float(prev_cfg.get("baseline_equity") or 0.0)
             if isinstance(prev_cfg.get("notify"), dict):
                 prev_notify = dict(prev_cfg["notify"])
+            if isinstance(prev_cfg.get("monitor"), dict):
+                prev_monitor = dict(prev_cfg["monitor"])
         except Exception:  # noqa: BLE001
             prev_baseline = 0.0
 
@@ -618,6 +631,12 @@ def save_and_rebuild_personal(
     clean_notify: dict[str, Any] = {}
     if wecom_url or auto_push:
         clean_notify = {"wecom_webhook": wecom_url, "auto_push": auto_push}
+
+    raw_monitor = cfg.get("monitor") if isinstance(cfg.get("monitor"), dict) else prev_monitor
+    clean_monitor: dict[str, Any] = {}
+    if raw_monitor:
+        from desk import monitor as desk_monitor
+        clean_monitor = desk_monitor.parse_monitor_config(raw_monitor)
 
     if reset_baseline:
         baseline_val = 0.0
@@ -637,6 +656,8 @@ def save_and_rebuild_personal(
     }
     if clean_notify:
         clean_cfg["notify"] = clean_notify
+    if clean_monitor:
+        clean_cfg["monitor"] = clean_monitor
 
     data_path = Path(data_dir)
     rep_path = Path(reports_dir)
@@ -1160,6 +1181,12 @@ _WORKBENCH_HTML = r"""
       <label>企微 Webhook：<input type="password" id="wb-wecom-url" class="wb-input" style="width:300px;" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." autocomplete="off"></label>
       <label class="small muted"><input type="checkbox" id="wb-wecom-auto"> 每次保存/刷新后自动推送操作指导到企微</label>
     </div>
+    <div class="wb-row">
+      <label class="small muted"><input type="checkbox" id="wb-mon-enabled"> 开启盘中行情+新闻自动监控</label>
+      <label class="small muted">每 <input type="number" min="1" max="240" step="1" id="wb-mon-interval" class="wb-input num" style="width:56px;" value="15"> 分钟</label>
+      <label class="small muted"><input type="checkbox" id="wb-mon-alert-only" checked> 仅触发提醒/新消息时推送（免打扰）</label>
+      <label class="small muted"><input type="checkbox" id="wb-mon-hours-only" checked> 仅A股交易时段(09:25-15:05)</label>
+    </div>
 
     <div class="tbl-wrap">
       <table>
@@ -1349,6 +1376,15 @@ _WORKBENCH_JS = r"""
     if (wUrl) wUrl.value = nCfg.wecom_webhook || '';
     const wAuto = document.getElementById('wb-wecom-auto');
     if (wAuto) wAuto.checked = Boolean(nCfg.auto_push);
+    const mCfg = cfg.monitor || wbState.monitor_config || {};
+    const mEn = document.getElementById('wb-mon-enabled');
+    if (mEn) mEn.checked = Boolean(mCfg.enabled);
+    const mInt = document.getElementById('wb-mon-interval');
+    if (mInt) mInt.value = mCfg.interval_minutes != null ? mCfg.interval_minutes : 15;
+    const mAo = document.getElementById('wb-mon-alert-only');
+    if (mAo) mAo.checked = mCfg.only_on_alert !== false;
+    const mHo = document.getElementById('wb-mon-hours-only');
+    if (mHo) mHo.checked = mCfg.trading_hours_only !== false;
     renderTables();
   }
 
@@ -1478,6 +1514,11 @@ _WORKBENCH_JS = r"""
     const resetBase = Boolean(document.getElementById('wb-reset-base')?.checked);
     const wecomUrl = (document.getElementById('wb-wecom-url')?.value || '').trim();
     const wecomAuto = Boolean(document.getElementById('wb-wecom-auto')?.checked);
+    const monPrev = (wbState.config && wbState.config.monitor) || wbState.monitor_config || {};
+    const monEnabled = Boolean(document.getElementById('wb-mon-enabled')?.checked);
+    const monInterval = Number(document.getElementById('wb-mon-interval')?.value || monPrev.interval_minutes || 15);
+    const monAlertOnly = document.getElementById('wb-mon-alert-only') ? Boolean(document.getElementById('wb-mon-alert-only').checked) : (monPrev.only_on_alert !== false);
+    const monHoursOnly = document.getElementById('wb-mon-hours-only') ? Boolean(document.getElementById('wb-mon-hours-only').checked) : (monPrev.trading_hours_only !== false);
 
     const payload = {
       config: {
@@ -1487,6 +1528,7 @@ _WORKBENCH_JS = r"""
         holdings: wbHoldings.map(h => ({ code: String(h.code || '').trim(), name: String(h.name || '').trim(), sector: String(h.sector || '未分类').trim(), qty: Number(h.qty), cost: Number(h.cost) })),
         watchlist: wbWatchlist.map(w => ({ code: String(w.code || '').trim(), name: String(w.name || '').trim(), sector: String(w.sector || '自选').trim() })),
         notify: { wecom_webhook: wecomUrl, auto_push: wecomAuto },
+        monitor: { ...monPrev, enabled: monEnabled, interval_minutes: monInterval, only_on_alert: monAlertOnly, trading_hours_only: monHoursOnly, include_news: monPrev.include_news !== false },
       },
       refresh_history: refreshHist,
       reset_baseline: resetBase,
@@ -1559,6 +1601,33 @@ _WORKBENCH_JS = r"""
       }
       if (btnEl) { btnEl.textContent = oldTxt; btnEl.disabled = false; }
     }
+  };
+
+  window.wbRunMonitor = async function(btnEl) {
+    const oldTxt = btnEl ? btnEl.textContent : '';
+    if (btnEl) { btnEl.disabled = true; btnEl.textContent = '⏳ 抓行情+新闻中...'; }
+    try {
+      const r = await fetch('/api/personal/monitor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true, push: true }),
+      });
+      const res = await r.json();
+      if (!r.ok || !res.ok) throw new Error(res.error || '监控失败');
+      const aCnt = (res.alerts || []).length;
+      const nCnt = (res.news || []).length;
+      if (res.notify && !res.notify.sent && res.notify.reason && res.notify.reason.includes('未配置')) {
+        wbOpenModal('editor');
+        showAlert('请先填写「企微 Webhook」地址并保存，即可把实时行情与新闻提醒推到企微群。', 'warn');
+      } else if (btnEl) {
+        btnEl.textContent = `✅ 已推监控(${aCnt}提醒·${nCnt}新闻)`;
+        setTimeout(() => { btnEl.textContent = oldTxt; btnEl.disabled = false; }, 2600);
+        return;
+      }
+    } catch (e) {
+      alert('实时监控执行失败：' + (e.message || String(e)));
+    }
+    if (btnEl) { btnEl.textContent = oldTxt; btnEl.disabled = false; }
   };
 
   window.wbCopyPlan = function(btnEl) {
@@ -1848,6 +1917,7 @@ ul {{ margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:12px; }}
           <button type="button" class="wb-btn" onclick="wbOpenModal('editor')">✏️ 编辑持仓 / 自选</button>
           <button type="button" class="wb-btn" onclick="wbRefreshNow(this)">🔄 刷新行情与清单</button>
           <button type="button" class="wb-btn" onclick="wbPushWecom(this)">📨 推送企微</button>
+          <button type="button" class="wb-btn" onclick="wbRunMonitor(this)">📡 实时监控推企微</button>
         </div>
       </div>
       <div class="small muted mono"><span id="wb-ver-badge" class="tag mono muted" style="display:none;margin-right:6px;"></span>下一交易日: {_esc(rep.get('next_trade_date'))} · 模式: {_esc(rep.get('mode'))} · {_esc(rep.get('generated_at'))}</div>

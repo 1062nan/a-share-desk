@@ -879,10 +879,11 @@ def test_serve_workbench_onboarding_save_refresh_and_readonly(tmp_path, monkeypa
         r_ref = requests.post(f"{base}/api/personal/refresh", json={}, timeout=10)
         assert r_ref.status_code == 200 and r_ref.json()["ok"] is True
 
-        # Saving notify.wecom_webhook exposes has_wecom_webhook & git_commit without leaking raw key
+        # Saving notify.wecom_webhook & monitor exposes has_wecom_webhook, monitor_config & git_commit without leaking raw key into reports
         demo_hook = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo-wecom-key-1234"
         cfg_with_notify = dict(saved_cfg)
         cfg_with_notify["notify"] = {"wecom_webhook": demo_hook, "auto_push": False}
+        cfg_with_notify["monitor"] = {"enabled": True, "interval_minutes": 10, "only_on_alert": True, "trading_hours_only": True}
         r_save2 = requests.post(f"{base}/api/personal/save", json={"config": cfg_with_notify}, timeout=10)
         assert r_save2.status_code == 200 and r_save2.json()["ok"] is True
 
@@ -892,6 +893,7 @@ def test_serve_workbench_onboarding_save_refresh_and_readonly(tmp_path, monkeypa
         assert st2.get("has_wecom_webhook") is True
         assert "git_commit" in st2
         assert st2["config"]["notify"]["wecom_webhook"] == demo_hook
+        assert st2["monitor_config"]["enabled"] is True and st2["monitor_config"]["interval_minutes"] == 10
         assert "demo-wecom-key-1234" not in (rep_dir / "my_dashboard.html").read_text(encoding="utf-8")
         assert "demo-wecom-key-1234" not in (rep_dir / "my_desk.json").read_text(encoding="utf-8")
         assert "demo-wecom-key-1234" not in (rep_dir / "my_action_plan.md").read_text(encoding="utf-8")
@@ -923,7 +925,14 @@ def test_serve_workbench_onboarding_save_refresh_and_readonly(tmp_path, monkeypa
         assert len(pushed_payloads) >= 1 and pushed_payloads[0]["url"] == demo_hook
         assert "demo-wecom-key-1234" not in r_not.text
 
-        # Read-only server rejects /api/personal/notify with 403 and hides config from state
+        r_mon = requests.post(f"{base}/api/personal/monitor", json={"force": True, "push": True}, timeout=10)
+        assert r_mon.status_code == 200
+        mon_js = r_mon.json()
+        assert mon_js["ok"] is True and mon_js["notify"]["sent"] is True
+        assert "demo-wecom-key-1234" not in r_mon.text
+        assert "demo-wecom-key-1234" not in (rep_dir / "my_monitor.json").read_text(encoding="utf-8")
+
+        # Read-only server rejects /api/personal/notify and /api/personal/monitor with 403 and hides config from state
         import threading
         from desk.serve import create_server
 
@@ -940,11 +949,12 @@ def test_serve_workbench_onboarding_save_refresh_and_readonly(tmp_path, monkeypa
         ro_thread.start()
         try:
             ro_base = f"http://127.0.0.1:{ro_srv.server_address[1]}"
-            r_ro = requests.post(f"{ro_base}/api/personal/notify", json={}, timeout=5)
-            assert r_ro.status_code == 403
+            assert requests.post(f"{ro_base}/api/personal/notify", json={}, timeout=5).status_code == 403
+            assert requests.post(f"{ro_base}/api/personal/monitor", json={}, timeout=5).status_code == 403
             r_ro_st = requests.get(f"{ro_base}/api/personal/state", timeout=5)
             assert r_ro_st.status_code == 200
             assert r_ro_st.json()["config"] is None
+            assert r_ro_st.json()["monitor_config"] is None
             assert "demo-wecom-key-1234" not in r_ro_st.text
         finally:
             ro_srv.shutdown()
@@ -1154,6 +1164,11 @@ def test_wecom_notify_format_validation_and_split(tmp_path, monkeypatch):
     rep = json.loads((tmp_path / "reports" / "my_desk.json").read_text(encoding="utf-8"))
     chunks = format_wecom_markdown(rep, max_bytes=3900)
     assert len(chunks) >= 2
+    full_md = "\n".join(chunks)
+    assert "### 🚨" in chunks[0]
+    assert ("🔴 【P1 立即退出】" in chunks[0] or "🟠 【P2 优先退出】" in chunks[0])
+    assert "🎯 挂单：" in chunks[0] and "🛑 硬止损：" in chunks[0]
+    assert "**🛡 持有防守" in full_md and "- **" in full_md
     for ch in chunks:
         assert len(ch.encode("utf-8")) <= 3900
         assert "|---" not in ch
@@ -1180,6 +1195,106 @@ def test_wecom_notify_format_validation_and_split(tmp_path, monkeypatch):
     send_res = send_wecom_markdown(valid_url, chunks)
     assert send_res.get("ok") is True
     assert len(sent_chunks) == len(chunks)
+
+
+def test_monitor_alerts_news_dedup_and_wecom_card(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from desk import monitor, notify, personal
+
+    tz = ZoneInfo("Asia/Shanghai")
+    data_dir = tmp_path / "data"
+    _seed_generic_data(data_dir)
+
+    # 交易时段校验（calendar.csv 覆盖 2026-01-01 ~ 2026-04-10；其后退回工作日规则）
+    assert monitor.is_trading_session(datetime(2026, 12, 14, 9, 30, tzinfo=tz), data_dir) is True    # 周一盘中
+    assert monitor.is_trading_session(datetime(2026, 12, 14, 12, 0, tzinfo=tz), data_dir) is False   # 午休
+    assert monitor.is_trading_session(datetime(2026, 12, 14, 14, 30, tzinfo=tz), data_dir) is True   # 周一下午
+    assert monitor.is_trading_session(datetime(2026, 12, 13, 10, 0, tzinfo=tz), data_dir) is False   # 周日
+
+    cfg = {
+        "cash": 50000.0,
+        "limits": {"max_further_drawdown": 0.15, "target_max_positions": 3},
+        "holdings": [
+            {"code": "688981", "name": "中芯国际", "sector": "半导体", "qty": 100, "cost": 115.0},   # 科创板<200股碎仓 -> P1 sell
+            {"code": "000001", "name": "平安银行", "sector": "金融", "qty": 10000, "cost": 12.5},
+        ],
+        "watchlist": [
+            {"code": "300750", "name": "宁德时代", "sector": "新能源"},
+        ],
+    }
+    rep = personal.analyze_personal(cfg, data_dir=data_dir, live=False)
+    h_by_code = {h["code"]: h for h in rep["holdings"]}
+    smic = h_by_code["688981"]
+    pingan = h_by_code["000001"]
+
+    live_quotes = {
+        "688981": {
+            "code": "688981",
+            "name": "中芯国际",
+            "price": round(smic["preclose"] * 1.028, 2),
+            "preclose": smic["preclose"],
+            "chg_pct": 0.028,
+        },
+        "000001": {
+            "code": "000001",
+            "name": "平安银行",
+            "price": round(min(pingan["stop_2atr"], pingan["low20"]) * 0.98, 2),
+            "preclose": pingan["preclose"],
+            "chg_pct": -0.02,
+        },
+        "300750": {
+            "code": "300750",
+            "name": "宁德时代",
+            "price": round(rep["watchlist"][0]["preclose"] * 1.01, 2),
+            "preclose": rep["watchlist"][0]["preclose"],
+            "chg_pct": 0.01,
+        },
+    }
+    news_items = [
+        {
+            "id": "em:AN123:000001",
+            "code": "000001",
+            "stock_label": "平安银行(000001)",
+            "held": True,
+            "kind": "announcement",
+            "sentiment": "bearish",
+            "title": "平安银行关于重要股东减持股份计划的公告",
+            "time": "2026-12-16 10:15:00",
+            "time_short": "10:15",
+            "source": "东财公告",
+            "url": "https://data.eastmoney.com/notices/detail/000001/AN123.html",
+        }
+    ]
+    mon_cfg = monitor.parse_monitor_config({"enabled": True, "interval_minutes": 15, "cooldown_minutes": 60})
+    t0 = datetime(2026, 12, 16, 10, 20, tzinfo=tz)
+
+    # Case 1: 首次触发止损破位 + 利空公告 + 优先退出标的反抽卖窗
+    res1 = monitor.evaluate_intraday_alerts(rep, live_quotes, news_items, prev_state={}, mon_cfg=mon_cfg, force=False, now_dt=t0)
+    rules_hit = {(a["code"], a["rule"]): a for a in res1["alerts"]}
+    assert ("688981", "exit_rebound_window") in rules_hit
+    assert rules_hit[("688981", "exit_rebound_window")]["level"] == "action"
+    assert ("000001", "stop_breach") in rules_hit
+    assert rules_hit[("000001", "stop_breach")]["level"] == "critical"
+    assert ("000001", "bearish_news") in rules_hit
+    assert rules_hit[("000001", "bearish_news")]["level"] == "critical"
+    assert len(res1["news"]) == 1
+
+    # Case 2: 5分钟后同价同新闻再次评估（force=False），冷却与已读去重屏蔽重复推送
+    t1 = datetime(2026, 12, 16, 10, 25, tzinfo=tz)
+    res2 = monitor.evaluate_intraday_alerts(rep, live_quotes, news_items, prev_state=res1["next_state"], mon_cfg=mon_cfg, force=False, now_dt=t1)
+    assert res2["alerts"] == []
+    assert res2["news"] == [] and res2["new_news_count"] == 0
+
+    # Case 3: 企微实时监控卡片格式与字节分片合规
+    mon_chunks = notify.format_monitor_wecom_markdown(res1, max_bytes=3900)
+    assert len(mon_chunks) >= 1
+    joined = "\n".join(mon_chunks)
+    assert "### 🚨" in joined and "### 📰" in joined
+    for ch in mon_chunks:
+        assert len(ch.encode("utf-8")) <= 3900
+        assert "|---" not in ch
+
 
 
 

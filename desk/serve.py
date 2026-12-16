@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from desk import notify, personal, screenshot  # noqa: E402
+from desk import monitor, notify, personal, screenshot  # noqa: E402
 
 REPORTS = Path(os.environ.get("DESK_REPORTS", ROOT / "reports"))
 STATE = Path(os.environ.get("DESK_STATE", ROOT / "paper" / "state"))
@@ -177,6 +178,7 @@ class DeskHandler(SimpleHTTPRequestHandler):
                 "has_wecom_webhook": has_wh,
                 "git_commit": _git_short_commit(),
                 "vision_model": vision_model,
+                "monitor_config": monitor.parse_monitor_config((cfg or {}).get("monitor")) if write_ok else None,
                 "config": cfg,
                 "action_plan_md": plan_md,
             })
@@ -389,6 +391,20 @@ class DeskHandler(SimpleHTTPRequestHandler):
                 self._send_json(out)
                 return
 
+            if path == "/api/personal/monitor":
+                with _WRITE_LOCK:
+                    out = monitor.run_monitor_cycle(
+                        state_dir=self.server.state_dir,
+                        data_dir=self.server.data_dir,
+                        reports_dir=self.server.reports_dir,
+                        force=bool(body.get("force", True)),
+                        push=bool(body.get("push", True)),
+                        live=self.server.live,
+                        webhook_override=str(body.get("wecom_webhook") or ""),
+                    )
+                self._send_json(out)
+                return
+
             self.send_error(404)
         except ValueError as e:
             self._send_json({"ok": False, "error": str(e)}, status=400)
@@ -426,8 +442,48 @@ def create_server(
     )
 
 
+def start_monitor_thread(srv: DeskServer) -> threading.Thread:
+    """后台按配置间隔每 X 分钟执行盘中行情与新闻监控（仅在启用写入的主进程中运行）。"""
+    def _loop() -> None:
+        last_tick = 0.0
+        time.sleep(5)
+        while True:
+            try:
+                cfg_path = srv.state_dir / "my_desk.json"
+                if cfg_path.exists():
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    m_cfg = monitor.parse_monitor_config(cfg.get("monitor"))
+                    if m_cfg["enabled"]:
+                        now_mono = time.monotonic()
+                        if last_tick == 0.0 or (now_mono - last_tick) >= m_cfg["interval_minutes"] * 60:
+                            last_tick = now_mono
+                            res = monitor.run_monitor_cycle(
+                                state_dir=srv.state_dir,
+                                data_dir=srv.data_dir,
+                                reports_dir=srv.reports_dir,
+                                force=False,
+                                push=True,
+                                live=srv.live,
+                            )
+                            if not res.get("skipped"):
+                                print(
+                                    f"[monitor] alerts={len(res.get('alerts') or [])} "
+                                    f"new_news={res.get('new_news_count', 0)} notify={res.get('notify')}",
+                                    flush=True,
+                                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[monitor] loop error: {type(exc).__name__}: {str(exc)[:180]}", flush=True)
+            time.sleep(10)
+
+    th = threading.Thread(target=_loop, name="ashare-desk-monitor", daemon=True)
+    th.start()
+    return th
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
     srv = create_server(host="0.0.0.0", port=port)
+    if srv.write_enabled:
+        start_monitor_thread(srv)
     print(f"serving {srv.reports_dir} on :{port} (ui_write={srv.write_enabled})", flush=True)
     srv.serve_forever()

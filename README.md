@@ -130,7 +130,7 @@ bash deploy/cloudshell_run.sh
 - **GitHub 自动热更新（无需再手动敲 `git pull`）**：脚本默认启用 `AUTO_UPDATE=1`，每 `30` 秒后台检查一次 `origin/main`，只要仓库有新推送便自动拉取代码、重算本地个人看板（不影响 `paper/` 与 `reports/` 私有文件）并热重启 `8080` 服务，您只需刷新浏览器页面即可。（注：Google Cloud Shell 在无操作约 20 分钟后会按平台规则休眠；若配了 `INSTALL_AUTOSTART=1`，下次重连会自动拉起服务。）
 - **首次打开（无需编写任何 JSON 文件）**：直接进入引导建仓页，支持 **拖入 / 选择 / `Ctrl+V` 粘贴同花顺或券商「持仓」截图（最多 5 张，多页自动去重、跳过 0 股清仓与非 A 股、按实时行情修正成本/现价顺序）**，或切到 **「粘贴文本 / 表格（免 Key）」** 导入后一键保存。
 - **保存后（约 5～15 秒）**：自动仅拉取您关注个股的日线与四大基准指数，刷新出 **15% 硬地板、2×ATR 止损防线、高相关冗余对与次日 P1–P4 操作指导清单**。
-- **日常每次交易与企微推送**：在看板顶部可点 **「📸 上传截图更新持仓」**、**「✏️ 编辑持仓 / 自选」**、**「🔄 刷新行情与清单」** 或 **「📨 推送企微」**（在编辑表单填入企业微信群机器人 Webhook 并勾选自动推送，即可每次保存/刷新同步发手机群）。
+- **日常每次交易与企微推送 / 盘中监控**：在看板顶部可点 **「📸 上传截图更新持仓」**、**「✏️ 编辑持仓 / 自选」**、**「🔄 刷新行情与清单」**、**「📨 推送企微」** 与 **「📡 实时监控推企微」**；在编辑表单填入企业微信群机器人 Webhook 并勾选 **「开启盘中行情+新闻自动监控（每 X 分钟）」**，即可在交易时段自动抓取个股实时行情、东财公告、腾讯个股资讯与新浪 7×24 快讯，按止损/反抽卖窗/重大消息推送即时提醒卡片。
 
 ### 方式 B：Google Cloud Run + Cloud Scheduler 全天候托管（合上电脑也自动跑）
 
@@ -180,13 +180,17 @@ chmod a-w risk/engine.py risk/limits.md
 如果你只做少数重点板块与几只持仓股、全部人工下单，不需要开启全市场纸面流水线或任何券商接口：
 
 1. **网页端免 JSON 使用（推荐）**：在 Cloud Shell 或本机运行 `bash deploy/cloudshell_run.sh`（或直接运行 `uv run python desk/serve.py`）并打开网页，拖入/`Ctrl+V` 粘贴同花顺持仓截图，或粘贴文本/PC 表格，核对表格后点 **「确认保存并生成次日操作指导」** 即可自动维护被 `.gitignore` 隔离的 `paper/state/my_desk.json` 与 `reports/my_action_plan.md`。
-2. **命令行运行 / 企微 Webhook 推送（可选）**：
+2. **命令行运行 / 企微 Webhook 与盘中监控（可选）**：
    ```bash
    # 从截图或文本解析校验（可配合 --offline）
    uv run python -m desk.screenshot --image shot1.png shot2.png
    uv run python -m desk.screenshot --text "平安银行 11.5 5000股；可用资金 10万"
    # 基于已保存配置重算次日操作指导，并立即推送企微群机器人（也可单独设 WECOM_WEBHOOK_URL）
    uv run python -m desk.personal --notify
+   # 单次立即执行个股行情+新闻实时监控并推企微（忽略时段/冷却强制推送即时快照）
+   uv run python -m desk.monitor --once --force
+   # 按每 15 分钟持续轮询监控（默认仅交易时段且仅触发提醒/新消息时推送，防刷屏）
+   uv run python -m desk.monitor --loop --interval 15
    # 单独测试/预览企微推送格式（Webhook 示例：https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY）
    uv run python -m desk.notify --dry-run
    # 试算单笔新开仓建议股数（仅输出给人工参考）
