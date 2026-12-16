@@ -41,9 +41,9 @@ ALLOWED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp"}
 DEFAULT_VISION_MODEL = "gemini-3.8-flash"
 FALLBACK_VISION_MODELS = (
     "gemini-3.8-flash",
-    "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
     "gemini-3.6-flash",
+    "gemini-4-hydrogen",
     "gemini-2.5-flash",
 )
 V1BETA_EXTRA_MODELS = (
@@ -689,6 +689,8 @@ def _is_model_unavailable_error(exc: Exception) -> bool:
         or "not found for api version" in low
         or "not supported for generatecontent" in low
         or "no longer available" in low
+        or "limit: 0" in low
+        or ("free_tier" in low and "429" in low)
     )
 
 
@@ -776,7 +778,6 @@ def parse_screenshots_gemini(
     target_model = explicit_model or DEFAULT_VISION_MODEL
     parts = [VISION_PROMPT, *(types.Part.from_bytes(data=b, mime_type=m) for b, m, _ in cleaned_imgs)]
     cfg = types.GenerateContentConfig(
-        temperature=0.0,
         response_mime_type="application/json",
         response_schema=ScreenshotExtraction,
     )

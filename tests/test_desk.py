@@ -1010,6 +1010,7 @@ def test_screenshot_gemini_404_auto_discovery_and_v1beta_fallback(tmp_path, monk
             ]
 
         def generate_content(self, model=None, contents=None, config=None, **kwargs):
+            assert "temperature" not in getattr(config, "kwargs", {})
             m = str(model or "").removeprefix("models/")
             case_a_calls.append((self.api_version, m))
             if m == "gemini-3.9-flash" and self.api_version == "v1":
@@ -1070,6 +1071,7 @@ def test_screenshot_gemini_404_auto_discovery_and_v1beta_fallback(tmp_path, monk
             return [_FakeModelInfo("models/gemini-flash-latest", ["generateContent"])]
 
         def generate_content(self, model=None, contents=None, config=None, **kwargs):
+            assert "temperature" not in getattr(config, "kwargs", {})
             m = str(model or "").removeprefix("models/")
             case_b_calls.append((self.api_version, m))
             if self.api_version == "v1beta" and m == "gemini-flash-latest":
@@ -1086,6 +1088,35 @@ def test_screenshot_gemini_404_auto_discovery_and_v1beta_fallback(tmp_path, monk
     assert res_b.get("ok") is True
     assert str(res_b.get("engine", "")).endswith("@v1beta")
     assert any(v == "v1beta" and m == "gemini-flash-latest" for v, m in case_b_calls)
+
+    # Case C: gemini-3.8-flash hits free-tier limit: 0; falls back immediately to gemini-3.5-flash-lite
+    case_c_calls: list[str] = []
+
+    class _ClientCaseC:
+        def __init__(self, api_key=None, http_options=None, **kwargs):
+            self.models = self
+
+        def list(self):
+            return []
+
+        def generate_content(self, model=None, contents=None, config=None, **kwargs):
+            assert "temperature" not in getattr(config, "kwargs", {})
+            m = str(model or "").removeprefix("models/")
+            case_c_calls.append(m)
+            if m == "gemini-3.5-flash-lite":
+                return _FakeResp(valid_payload)
+            raise Exception("429 RESOURCE_EXHAUSTED: Quota exceeded for free_tier_requests, limit: 0")
+
+    fake_genai_mod.Client = _ClientCaseC
+    res_c = parse_screenshots_gemini(
+        sample_imgs,
+        api_key="test-fake-key",
+        data_dir=tmp_path,
+        live=False,
+    )
+    assert res_c.get("ok") is True
+    assert "gemini-3.5-flash-lite" in str(res_c.get("engine", ""))
+    assert case_c_calls[:2] == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
 
 
 def test_wecom_notify_format_validation_and_split(tmp_path, monkeypatch):
