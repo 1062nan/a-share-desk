@@ -38,7 +38,44 @@ DEFAULT_DATA = Path(os.environ.get("DESK_DATA", ROOT / "data"))
 MAX_SCREENSHOT_IMAGES = 5
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 ALLOWED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp"}
-DEFAULT_VISION_MODEL = "gemini-2.5-flash"
+DEFAULT_VISION_MODEL = "gemini-3.8-flash"
+FALLBACK_VISION_MODELS = (
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-2.5-flash",
+)
+V1BETA_EXTRA_MODELS = (
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
+)
+_EXCLUDED_DISCOVERY_TOKENS = (
+    "embedding",
+    "tts",
+    "audio",
+    "live",
+    "imagen",
+    "veo",
+    "aqa",
+    "robotics",
+    "computer-use",
+    "deep-research",
+    "decision",
+    "gemma",
+    "learnlm",
+)
+_PREFERRED_DISCOVERY_PREFIXES = (
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+)
 
 VISION_PROMPT = """你是中国 A 股持仓截图精确识别助手。用户会上传 1 到 5 张同花顺、东方财富、雪球或国内券商 APP/PC 端的「持仓」页面截图（同一账户可能因屏幕滚动分多张截取）。
 
@@ -632,6 +669,70 @@ def _sanitized_gemini_error(exc: Exception, key: str) -> str:
     return f"Gemini 视觉识别请求失败：{msg[:220]}"
 
 
+def _make_genai_client(genai_mod: Any, types_mod: Any, api_key: str, api_version: str | None = None) -> Any:
+    if not api_version:
+        return genai_mod.Client(api_key=api_key)
+    try:
+        return genai_mod.Client(
+            api_key=api_key,
+            http_options=types_mod.HttpOptions(api_version=api_version),
+        )
+    except TypeError:
+        return genai_mod.Client(api_key=api_key)
+
+
+def _is_model_unavailable_error(exc: Exception) -> bool:
+    low = repr(exc).lower()
+    return (
+        "404" in low
+        or "not_found" in low
+        or "not found for api version" in low
+        or "not supported for generatecontent" in low
+        or "no longer available" in low
+    )
+
+
+def _is_schema_or_version_error(exc: Exception) -> bool:
+    low = repr(exc).lower()
+    return "400" in low and ("response_schema" in low or "unknown name" in low or "invalid_argument" in low)
+
+
+def _discover_vision_models(client: Any) -> list[str]:
+    models_api = getattr(client, "models", None)
+    if models_api is None or not hasattr(models_api, "list"):
+        return []
+    candidates: list[str] = []
+    try:
+        for idx, m in enumerate(models_api.list()):
+            actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None)
+            if actions and not any("generatecontent" in str(a).lower() for a in actions):
+                continue
+            raw_name = str(getattr(m, "name", "") or "").removeprefix("models/").strip()
+            low = raw_name.lower()
+            if not low or not low.startswith("gemini"):
+                continue
+            if any(tok in low for tok in _EXCLUDED_DISCOVERY_TOKENS):
+                continue
+            candidates.append(raw_name)
+            if idx >= 80:
+                break
+    except Exception:  # noqa: BLE001
+        return []
+
+    def _rank(name: str) -> tuple[int, int, str]:
+        low = name.lower()
+        for p_idx, pref in enumerate(_PREFERRED_DISCOVERY_PREFIXES):
+            if low == pref or low.startswith(pref + "-"):
+                return (0, p_idx, name)
+        if "flash" in low and "latest" not in low:
+            return (1, 0, name)
+        if "pro" in low and "latest" not in low:
+            return (2, 0, name)
+        return (3, 0, name)
+
+    return sorted(dict.fromkeys(candidates), key=_rank)
+
+
 def parse_screenshots_gemini(
     images: list[tuple[bytes, str, str]],
     api_key: str = "",
@@ -667,12 +768,12 @@ def parse_screenshots_gemini(
     from google import genai
     from google.genai import types
 
-    target_model = (
+    explicit_model = (
         (model or "").strip()
         or os.environ.get("GEMINI_VISION_MODEL", "").strip()
         or os.environ.get("GEMINI_MODEL", "").strip()
-        or DEFAULT_VISION_MODEL
     )
+    target_model = explicit_model or DEFAULT_VISION_MODEL
     parts = [VISION_PROMPT, *(types.Part.from_bytes(data=b, mime_type=m) for b, m, _ in cleaned_imgs)]
     cfg = types.GenerateContentConfig(
         temperature=0.0,
@@ -680,20 +781,61 @@ def parse_screenshots_gemini(
         response_schema=ScreenshotExtraction,
     )
 
-    client = genai.Client(api_key=key)
     resp = None
-    for idx, m_try in enumerate(dict.fromkeys([target_model, "gemini-flash-latest"])):
-        try:
-            resp = client.models.generate_content(model=m_try, contents=parts, config=cfg)
-            target_model = m_try
-            break
-        except Exception as e:  # noqa: BLE001
-            err_txt = repr(e)
-            if idx == 0 and m_try != "gemini-flash-latest" and ("404" in err_txt or "NOT_FOUND" in err_txt):
-                continue
-            raise ValueError(_sanitized_gemini_error(e, key)) from e
+    used_engine_model = target_model
+    tried: list[str] = []
+    last_exc: Exception | None = None
 
-    assert resp is not None
+    def _try_candidates(cli: Any, candidates: list[str], tag: str = "") -> tuple[Any | None, str | None, bool]:
+        nonlocal last_exc
+        saw_schema_err = False
+        for m_try in candidates:
+            label = f"{m_try}{tag}"
+            if label in tried:
+                continue
+            tried.append(label)
+            try:
+                out = cli.models.generate_content(model=m_try, contents=parts, config=cfg)
+                return out, label, False
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if _is_model_unavailable_error(exc):
+                    continue
+                if _is_schema_or_version_error(exc):
+                    saw_schema_err = True
+                    continue
+                raise ValueError(_sanitized_gemini_error(exc, key)) from exc
+        return None, None, saw_schema_err
+
+    # Phase 1: default API (v1 in google-genai 3.x) with active 2026 model list
+    client = _make_genai_client(genai, types, key)
+    phase1 = list(dict.fromkeys([target_model, *FALLBACK_VISION_MODELS]))
+    if not explicit_model:
+        phase1 = [m for m in phase1 if not m.endswith("-latest")]
+    resp, hit_label, schema_err = _try_candidates(client, phase1)
+
+    # Phase 2: dynamic models.list() discovery on default API version
+    if resp is None and not schema_err:
+        discovered_v1 = [m for m in _discover_vision_models(client) if m not in tried][:3]
+        if discovered_v1:
+            resp, hit_label, schema_err = _try_candidates(client, discovered_v1)
+
+    # Phase 3: automatic v1beta fallback + dynamic discovery on v1beta
+    if resp is None:
+        beta_client = _make_genai_client(genai, types, key, api_version="v1beta")
+        beta_discovered = _discover_vision_models(beta_client)
+        beta_candidates = list(dict.fromkeys([target_model, *beta_discovered, *V1BETA_EXTRA_MODELS]))[:6]
+        resp, hit_label, _ = _try_candidates(beta_client, beta_candidates, tag="@v1beta")
+
+    if resp is None:
+        msg = _sanitized_gemini_error(last_exc or RuntimeError("404 NOT_FOUND"), key)
+        if tried:
+            msg = f"{msg}（已尝试：{', '.join(tried[:8])}）"
+        raise ValueError(msg)
+
+    assert hit_label is not None
+    used_engine_model = hit_label
+
     if getattr(resp, "parsed", None) is not None and isinstance(resp.parsed, ScreenshotExtraction):
         ext = resp.parsed
     else:
@@ -710,7 +852,7 @@ def parse_screenshots_gemini(
         existing_cfg=existing_cfg,
         data_dir=data_dir,
         live=live,
-        engine=f"gemini:{target_model}",
+        engine=f"gemini:{used_engine_model}",
         merge_mode=merge_mode,
     )
 

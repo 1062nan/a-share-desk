@@ -811,7 +811,7 @@ def test_screenshot_gemini_structured_mock(tmp_path, monkeypatch):
     assert "secret-demo-key" not in str(ei.value) and "Key" in str(ei.value)
 
 
-def test_serve_workbench_onboarding_save_refresh_and_readonly(tmp_path):
+def test_serve_workbench_onboarding_save_refresh_and_readonly(tmp_path, monkeypatch):
     import threading
     import requests
     from desk import serve
@@ -878,9 +878,309 @@ def test_serve_workbench_onboarding_save_refresh_and_readonly(tmp_path):
 
         r_ref = requests.post(f"{base}/api/personal/refresh", json={}, timeout=10)
         assert r_ref.status_code == 200 and r_ref.json()["ok"] is True
+
+        # Saving notify.wecom_webhook exposes has_wecom_webhook & git_commit without leaking raw key
+        demo_hook = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo-wecom-key-1234"
+        cfg_with_notify = dict(saved_cfg)
+        cfg_with_notify["notify"] = {"wecom_webhook": demo_hook, "auto_push": False}
+        r_save2 = requests.post(f"{base}/api/personal/save", json={"config": cfg_with_notify}, timeout=10)
+        assert r_save2.status_code == 200 and r_save2.json()["ok"] is True
+
+        r_st2 = requests.get(f"{base}/api/personal/state", timeout=5)
+        assert r_st2.status_code == 200
+        st2 = r_st2.json()
+        assert st2.get("has_wecom_webhook") is True
+        assert "git_commit" in st2
+        assert st2["config"]["notify"]["wecom_webhook"] == demo_hook
+        assert "demo-wecom-key-1234" not in (rep_dir / "my_dashboard.html").read_text(encoding="utf-8")
+        assert "demo-wecom-key-1234" not in (rep_dir / "my_desk.json").read_text(encoding="utf-8")
+        assert "demo-wecom-key-1234" not in (rep_dir / "my_action_plan.md").read_text(encoding="utf-8")
+
+        pushed_payloads: list[dict] = []
+
+        class _FakeWecomResp:
+            status_code = 200
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"errcode": 0, "errmsg": "ok"}
+
+        real_post = requests.post
+
+        def _fake_notify_post(url, *args, **kwargs):
+            if str(url).startswith("https://qyapi.weixin.qq.com/"):
+                pushed_payloads.append({"url": url, "json": kwargs.get("json")})
+                return _FakeWecomResp()
+            return real_post(url, *args, **kwargs)
+
+        import desk.notify as desk_notify
+        monkeypatch.setattr(desk_notify.requests, "post", _fake_notify_post)
+
+        r_not = requests.post(f"{base}/api/personal/notify", json={}, timeout=10)
+        assert r_not.status_code == 200 and r_not.json()["ok"] is True
+        assert len(pushed_payloads) >= 1 and pushed_payloads[0]["url"] == demo_hook
+        assert "demo-wecom-key-1234" not in r_not.text
+
+        # Read-only server rejects /api/personal/notify with 403 and hides config from state
+        import threading
+        from desk.serve import create_server
+
+        ro_srv = create_server(
+            host="127.0.0.1",
+            port=0,
+            reports_dir=rep_dir,
+            state_dir=state_dir,
+            data_dir=data_dir,
+            write_enabled=False,
+            live=False,
+        )
+        ro_thread = threading.Thread(target=ro_srv.serve_forever, daemon=True)
+        ro_thread.start()
+        try:
+            ro_base = f"http://127.0.0.1:{ro_srv.server_address[1]}"
+            r_ro = requests.post(f"{ro_base}/api/personal/notify", json={}, timeout=5)
+            assert r_ro.status_code == 403
+            r_ro_st = requests.get(f"{ro_base}/api/personal/state", timeout=5)
+            assert r_ro_st.status_code == 200
+            assert r_ro_st.json()["config"] is None
+            assert "demo-wecom-key-1234" not in r_ro_st.text
+        finally:
+            ro_srv.shutdown()
+            ro_srv.server_close()
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_screenshot_gemini_404_auto_discovery_and_v1beta_fallback(tmp_path, monkeypatch):
+    import sys
+    import types
+    from desk.screenshot import parse_screenshots_gemini
+
+    _seed_generic_data(tmp_path)
+
+    valid_payload = json.dumps(
+        {
+            "available_cash": 50000.0,
+            "holdings": [
+                {"code": "600519", "name": "贵州茅台", "qty": 100, "cost": 1500.0},
+            ],
+            "notes": ["mocked vision ok"],
+        },
+        ensure_ascii=False,
+    )
+
+    class _FakeResp:
+        def __init__(self, text: str):
+            self.text = text
+            self.parsed = None
+
+    class _FakeModelInfo:
+        def __init__(self, name: str, methods=None):
+            self.name = name
+            self.supported_actions = methods or ["generateContent"]
+            self.supported_generation_methods = methods or ["generateContent"]
+
+    # Case A: preset v1 models return 404 NOT_FOUND; Phase 2 models.list() discovers gemini-3.9-flash
+    case_a_calls: list[tuple[str, str]] = []
+
+    class _ClientCaseA:
+        def __init__(self, api_key=None, http_options=None, **kwargs):
+            ver = getattr(http_options, "api_version", None) if http_options is not None else "v1"
+            self.api_version = ver or "v1"
+            self.models = self
+
+        def list(self):
+            return [
+                _FakeModelInfo("models/gemini-embedding-2", ["embedContent"]),
+                _FakeModelInfo("models/gemini-3.8-flash-tts", ["generateContent"]),
+                _FakeModelInfo("models/gemini-3.9-flash", ["generateContent"]),
+            ]
+
+        def generate_content(self, model=None, contents=None, config=None, **kwargs):
+            m = str(model or "").removeprefix("models/")
+            case_a_calls.append((self.api_version, m))
+            if m == "gemini-3.9-flash" and self.api_version == "v1":
+                return _FakeResp(valid_payload)
+            raise Exception(f"404 NOT_FOUND: models/{m} is not found for API version {self.api_version}")
+
+    fake_genai_mod = types.ModuleType("google.genai")
+    fake_genai_mod.Client = _ClientCaseA
+    fake_types_mod = types.ModuleType("google.genai.types")
+
+    class _HttpOptions:
+        def __init__(self, api_version="v1", **kwargs):
+            self.api_version = api_version
+
+    class _Part:
+        @staticmethod
+        def from_bytes(data=b"", mime_type="image/png"):
+            return {"data": data, "mime_type": mime_type}
+
+    class _GenerateContentConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    fake_types_mod.HttpOptions = _HttpOptions
+    fake_types_mod.Part = _Part
+    fake_types_mod.GenerateContentConfig = _GenerateContentConfig
+    fake_genai_mod.types = fake_types_mod
+
+    fake_google_mod = types.ModuleType("google")
+    fake_google_mod.genai = fake_genai_mod
+
+    monkeypatch.setitem(sys.modules, "google", fake_google_mod)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai_mod)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types_mod)
+
+    sample_imgs = [(b"\x89PNG\r\n\x1a\nfake", "image/png", "ths.png")]
+    res_a = parse_screenshots_gemini(
+        sample_imgs,
+        api_key="test-fake-key",
+        data_dir=tmp_path,
+        live=False,
+    )
+    assert res_a.get("ok") is True
+    assert "gemini-3.9-flash" in str(res_a.get("engine", ""))
+    assert len(res_a.get("holdings", [])) == 1
+    assert any(m == "gemini-3.9-flash" and v == "v1" for v, m in case_a_calls)
+
+    # Case B: all v1 models return 404 NOT_FOUND; falls back to v1beta and succeeds on gemini-flash-latest
+    case_b_calls: list[tuple[str, str]] = []
+
+    class _ClientCaseB:
+        def __init__(self, api_key=None, http_options=None, **kwargs):
+            ver = getattr(http_options, "api_version", None) if http_options is not None else "v1"
+            self.api_version = ver or "v1"
+            self.models = self
+
+        def list(self):
+            return [_FakeModelInfo("models/gemini-flash-latest", ["generateContent"])]
+
+        def generate_content(self, model=None, contents=None, config=None, **kwargs):
+            m = str(model or "").removeprefix("models/")
+            case_b_calls.append((self.api_version, m))
+            if self.api_version == "v1beta" and m == "gemini-flash-latest":
+                return _FakeResp(valid_payload)
+            raise Exception(f"404 NOT_FOUND: models/{m} is not found for API version {self.api_version}")
+
+    fake_genai_mod.Client = _ClientCaseB
+    res_b = parse_screenshots_gemini(
+        sample_imgs,
+        api_key="test-fake-key",
+        data_dir=tmp_path,
+        live=False,
+    )
+    assert res_b.get("ok") is True
+    assert str(res_b.get("engine", "")).endswith("@v1beta")
+    assert any(v == "v1beta" and m == "gemini-flash-latest" for v, m in case_b_calls)
+
+
+def test_wecom_notify_format_validation_and_split(tmp_path, monkeypatch):
+    from desk.notify import (
+        format_wecom_markdown,
+        mask_webhook,
+        send_wecom_markdown,
+        validate_wecom_webhook,
+    )
+    from desk.personal import save_and_rebuild_personal
+
+    valid_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=secret-demo-token-9988"
+    assert validate_wecom_webhook(valid_url) == valid_url
+
+    for bad_url in [
+        "http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+        "https://evil.example.com/cgi-bin/webhook/send?key=abc",
+        "https://qyapi.weixin.qq.com/cgi-bin/webhook/send",
+        "https://qyapi.weixin.qq.com/other/path?key=abc",
+        "",
+    ]:
+        with pytest.raises(ValueError):
+            validate_wecom_webhook(bad_url)
+
+    masked = mask_webhook(valid_url)
+    assert "secret-demo-token-9988" not in masked
+    assert "qyapi.weixin.qq.com" in masked
+
+    data_dir = tmp_path / "data"
+    _seed_generic_data(data_dir)
+    dates = pd.bdate_range("2026-01-01", periods=70).strftime("%Y-%m-%d")
+
+    holdings = [
+        {
+            "code": f"{600000 + i:06d}",
+            "name": f"测试标的甲乙丙丁戊己庚辛{i:02d}",
+            "sector": "半导体" if i % 2 == 0 else "人工智能",
+            "qty": 100 * (i + 1),
+            "cost": 25.5 + i,
+        }
+        for i in range(30)
+    ]
+    for idx, h in enumerate(holdings):
+        px0 = float(h["cost"])
+        _write_csv(data_dir, h["code"], [
+            {
+                "date": d,
+                "open": round(px0 * (1 + 0.001 * k) * 0.995, 2),
+                "high": round(px0 * (1 + 0.001 * k) * 1.02, 2),
+                "low": round(px0 * (1 + 0.001 * k) * 0.98, 2),
+                "close": round(px0 * (1 + 0.001 * k) + 0.01 * (idx % 3), 2),
+                "volume": 1e6,
+                "amount": 1e8,
+                "turnover": 0.02,
+                "hfq_factor": 1.0,
+            }
+            for k, d in enumerate(dates)
+        ])
+
+    cfg = {
+        "cash": 50000.0,
+        "limits": {"max_further_drawdown": 0.15, "target_max_positions": 3},
+        "holdings": holdings,
+        "watchlist": [
+            {"code": "300750", "name": "宁德时代", "sector": "新能源"},
+            {"code": "688981", "name": "中芯国际", "sector": "半导体"},
+        ],
+    }
+    save_and_rebuild_personal(
+        cfg,
+        state_dir=tmp_path / "state",
+        reports_dir=tmp_path / "reports",
+        data_dir=data_dir,
+        live=False,
+    )
+    rep = json.loads((tmp_path / "reports" / "my_desk.json").read_text(encoding="utf-8"))
+    chunks = format_wecom_markdown(rep, max_bytes=3900)
+    assert len(chunks) >= 2
+    for ch in chunks:
+        assert len(ch.encode("utf-8")) <= 3900
+        assert "|---" not in ch
+
+    sent_chunks: list[str] = []
+
+    class _RespOk:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"errcode": 0, "errmsg": "ok"}
+
+    def _fake_post(url, json=None, timeout=10.0, **kwargs):
+        assert url == valid_url
+        sent_chunks.append(json["markdown"]["content"])
+        return _RespOk()
+
+    import desk.notify as desk_notify
+    monkeypatch.setattr(desk_notify.requests, "post", _fake_post)
+
+    send_res = send_wecom_markdown(valid_url, chunks)
+    assert send_res.get("ok") is True
+    assert len(sent_chunks) == len(chunks)
+
 
 
 

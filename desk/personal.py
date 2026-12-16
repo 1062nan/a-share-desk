@@ -536,6 +536,7 @@ def save_and_rebuild_personal(
     refresh_history: bool = False,
     reset_baseline: bool = False,
     live: bool = True,
+    send_notify: bool | None = None,
 ) -> dict[str, Any]:
     """校验并原子写入 paper/state/my_desk.json，增量补齐历史日线并重算次日操作指导与个人看板。"""
     if not isinstance(cfg, dict):
@@ -598,12 +599,25 @@ def save_and_rebuild_personal(
 
     state_path = Path(state_dir) / "my_desk.json"
     prev_baseline = 0.0
+    prev_notify: dict[str, Any] = {}
     if state_path.exists():
         try:
             prev_cfg = json.loads(state_path.read_text(encoding="utf-8"))
             prev_baseline = float(prev_cfg.get("baseline_equity") or 0.0)
+            if isinstance(prev_cfg.get("notify"), dict):
+                prev_notify = dict(prev_cfg["notify"])
         except Exception:  # noqa: BLE001
             prev_baseline = 0.0
+
+    raw_notify = cfg.get("notify") if isinstance(cfg.get("notify"), dict) else prev_notify
+    wecom_url = str((raw_notify or {}).get("wecom_webhook") or "").strip()
+    if wecom_url:
+        from desk import notify as wecom_notify
+        wecom_url = wecom_notify.validate_wecom_webhook(wecom_url)
+    auto_push = bool((raw_notify or {}).get("auto_push", False))
+    clean_notify: dict[str, Any] = {}
+    if wecom_url or auto_push:
+        clean_notify = {"wecom_webhook": wecom_url, "auto_push": auto_push}
 
     if reset_baseline:
         baseline_val = 0.0
@@ -621,6 +635,8 @@ def save_and_rebuild_personal(
         "holdings": clean_holdings,
         "watchlist": clean_watch,
     }
+    if clean_notify:
+        clean_cfg["notify"] = clean_notify
 
     data_path = Path(data_dir)
     rep_path = Path(reports_dir)
@@ -642,7 +658,19 @@ def save_and_rebuild_personal(
     _atomic_write_text(rep_path / "my_desk.json", json.dumps(rep, ensure_ascii=False, indent=1))
     _atomic_write_text(rep_path / "my_action_plan.md", render_action_plan_md(rep))
     _atomic_write_text(rep_path / "my_dashboard.html", render_html(rep))
-    return {"config": clean_cfg, "report": rep, "fetch": fetch_res}
+
+    eff_webhook = wecom_url or os.environ.get("WECOM_WEBHOOK_URL", "").strip()
+    should_push = (send_notify is True) or (send_notify is None and auto_push and bool(eff_webhook))
+    notify_res: dict[str, Any] = {"sent": False}
+    if should_push and eff_webhook:
+        try:
+            from desk import notify as wecom_notify
+            push_out = wecom_notify.push_personal_plan(rep, webhook_url=eff_webhook)
+            notify_res = {"sent": True, **push_out}
+        except Exception as exc:  # noqa: BLE001
+            notify_res = {"sent": True, "ok": False, "error": str(exc)[:220]}
+
+    return {"config": clean_cfg, "report": rep, "fetch": fetch_res, "notify": notify_res}
 
 
 def next_trading_date(data_dir: Path, as_of: str) -> str:
@@ -1083,9 +1111,10 @@ _WORKBENCH_HTML = r"""
     <div class="wb-row" id="wb-key-box">
       <span id="wb-env-key-badge" class="wb-note ok" style="display:none;padding:5px 10px;">✅ 服务端已配置 Gemini 视觉引擎（免填 Key，或右侧可选填临时 Key）</span>
       <label class="small muted" id="wb-key-label">Gemini API Key：</label>
-      <input type="password" id="wb-api-key" class="wb-input" style="width:260px;" placeholder="AIza...（只在浏览器保留，绝不写入仓库）" autocomplete="off">
+      <input type="password" id="wb-api-key" class="wb-input" style="width:240px;" placeholder="AIza...（只在浏览器保留，绝不写入仓库）" autocomplete="off">
       <label class="small muted"><input type="checkbox" id="wb-remember-key" checked> 在本机浏览器记住</label>
-      <span class="small muted">无 Key 可用左侧「粘贴文本 / 表格（免 Key）」</span>
+      <a class="small" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">获取/查看 API Key ↗</a>
+      <span class="small muted">（无 Key 可切「粘贴文本」免 Key 导入）</span>
     </div>
     <div class="wb-row">
       <button type="button" class="wb-btn primary" id="wb-parse-img-btn" onclick="wbParseScreenshots()">✨ 开始智能识别并按实盘校验</button>
@@ -1126,6 +1155,10 @@ _WORKBENCH_HTML = r"""
       <label>目标持仓上限(只)：<input type="number" step="1" min="1" max="20" id="wb-max-pos" class="wb-input num" style="width:62px;" value="4"></label>
       <label class="small muted"><input type="checkbox" id="wb-refresh-hist"> 顺带强制刷新日线</label>
       <label class="small muted"><input type="checkbox" id="wb-reset-base"> 以本次总权益重设回撤基准</label>
+    </div>
+    <div class="wb-row">
+      <label>企微 Webhook：<input type="password" id="wb-wecom-url" class="wb-input" style="width:300px;" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." autocomplete="off"></label>
+      <label class="small muted"><input type="checkbox" id="wb-wecom-auto"> 每次保存/刷新后自动推送操作指导到企微</label>
     </div>
 
     <div class="tbl-wrap">
@@ -1311,6 +1344,11 @@ _WORKBENCH_JS = r"""
     if (ddInp && lim.max_further_drawdown != null) ddInp.value = Math.round(lim.max_further_drawdown * 100);
     const mpInp = document.getElementById('wb-max-pos');
     if (mpInp && lim.target_max_positions != null) mpInp.value = lim.target_max_positions;
+    const nCfg = cfg.notify || {};
+    const wUrl = document.getElementById('wb-wecom-url');
+    if (wUrl) wUrl.value = nCfg.wecom_webhook || '';
+    const wAuto = document.getElementById('wb-wecom-auto');
+    if (wAuto) wAuto.checked = Boolean(nCfg.auto_push);
     renderTables();
   }
 
@@ -1438,6 +1476,8 @@ _WORKBENCH_JS = r"""
     const maxPos = Number(document.getElementById('wb-max-pos')?.value || 4);
     const refreshHist = Boolean(document.getElementById('wb-refresh-hist')?.checked);
     const resetBase = Boolean(document.getElementById('wb-reset-base')?.checked);
+    const wecomUrl = (document.getElementById('wb-wecom-url')?.value || '').trim();
+    const wecomAuto = Boolean(document.getElementById('wb-wecom-auto')?.checked);
 
     const payload = {
       config: {
@@ -1446,6 +1486,7 @@ _WORKBENCH_JS = r"""
         limits: { ...wbExtraLimits, max_further_drawdown: maxDd, target_max_positions: maxPos },
         holdings: wbHoldings.map(h => ({ code: String(h.code || '').trim(), name: String(h.name || '').trim(), sector: String(h.sector || '未分类').trim(), qty: Number(h.qty), cost: Number(h.cost) })),
         watchlist: wbWatchlist.map(w => ({ code: String(w.code || '').trim(), name: String(w.name || '').trim(), sector: String(w.sector || '自选').trim() })),
+        notify: { wecom_webhook: wecomUrl, auto_push: wecomAuto },
       },
       refresh_history: refreshHist,
       reset_baseline: resetBase,
@@ -1462,6 +1503,9 @@ _WORKBENCH_JS = r"""
       });
       const res = await r.json();
       if (!r.ok || !res.ok) throw new Error(res.error || '保存失败');
+      if (res.notify && res.notify.sent && res.notify.ok === false) {
+        alert('持仓已保存，但企微自动推送失败：' + (res.notify.error || '未知错误'));
+      }
       window.location.href = (res.redirect || '/my') + '?t=' + Date.now();
     } catch (e) {
       showAlert(esc(e.message || String(e)), 'err');
@@ -1480,10 +1524,40 @@ _WORKBENCH_JS = r"""
       });
       const res = await r.json();
       if (!r.ok || !res.ok) throw new Error(res.error || '刷新失败');
+      if (res.notify && res.notify.sent && res.notify.ok === false) {
+        alert('行情已刷新，但企微自动推送失败：' + (res.notify.error || '未知错误'));
+      }
       window.location.href = '/my?t=' + Date.now();
     } catch (e) {
       alert('刷新失败：' + (e.message || String(e)));
       if (btnEl) btnEl.disabled = false;
+    }
+  };
+
+  window.wbPushWecom = async function(btnEl) {
+    const oldTxt = btnEl ? btnEl.textContent : '';
+    if (btnEl) { btnEl.disabled = true; btnEl.textContent = '⏳ 推送企微中...'; }
+    try {
+      const r = await fetch('/api/personal/notify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const res = await r.json();
+      if (!r.ok || !res.ok) throw new Error(res.error || '推送失败');
+      if (btnEl) {
+        btnEl.textContent = `✅ 已推企微 (${res.chunks || 1}段)`;
+        setTimeout(() => { btnEl.textContent = oldTxt; btnEl.disabled = false; }, 2200);
+      }
+    } catch (e) {
+      const msg = e.message || String(e);
+      if (msg.includes('未配置企微 Webhook')) {
+        wbOpenModal('editor');
+        showAlert('请先在下方填写「企微 Webhook」地址（可顺带勾选自动推送）后点保存，或保存后再点「推送企微」。', 'warn');
+      } else {
+        alert('企微推送失败：' + msg);
+      }
+      if (btnEl) { btnEl.textContent = oldTxt; btnEl.disabled = false; }
     }
   };
 
@@ -1555,6 +1629,10 @@ _WORKBENCH_JS = r"""
       if (wbState.ui_write_enabled) {
         const bar = document.getElementById('wb-toolbar');
         if (bar) bar.style.display = 'flex';
+      }
+      if (wbState.git_commit) {
+        const vb = document.getElementById('wb-ver-badge');
+        if (vb) { vb.textContent = '代码 ' + wbState.git_commit; vb.style.display = 'inline-block'; }
       }
       if (wbState.has_env_gemini_key) {
         const b = document.getElementById('wb-env-key-badge');
@@ -1769,9 +1847,10 @@ ul {{ margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:12px; }}
           <button type="button" class="wb-btn primary" onclick="wbOpenModal('screenshot')">📸 上传截图更新持仓</button>
           <button type="button" class="wb-btn" onclick="wbOpenModal('editor')">✏️ 编辑持仓 / 自选</button>
           <button type="button" class="wb-btn" onclick="wbRefreshNow(this)">🔄 刷新行情与清单</button>
+          <button type="button" class="wb-btn" onclick="wbPushWecom(this)">📨 推送企微</button>
         </div>
       </div>
-      <div class="small muted mono">下一交易日: {_esc(rep.get('next_trade_date'))} · 模式: {_esc(rep.get('mode'))} · {_esc(rep.get('generated_at'))}</div>
+      <div class="small muted mono"><span id="wb-ver-badge" class="tag mono muted" style="display:none;margin-right:6px;"></span>下一交易日: {_esc(rep.get('next_trade_date'))} · 模式: {_esc(rep.get('mode'))} · {_esc(rep.get('generated_at'))}</div>
     </div>
   </header>
   {banner}
@@ -1822,6 +1901,7 @@ def main():
     ap.add_argument("--data-dir", default=str(DEFAULT_DATA))
     ap.add_argument("--reports-dir", default=str(DEFAULT_REPORTS))
     ap.add_argument("--offline", action="store_true", help="仅使用本地 data/daily CSV，不请求腾讯实时行情")
+    ap.add_argument("--notify", action="store_true", help="生成操作指导后立即推送到企业微信 Webhook")
     ap.add_argument("--size", nargs=4, metavar=("CODE", "ENTRY", "STOP", "TARGET"), help="测算单笔新开仓建议股数")
     a = ap.parse_args()
 
@@ -1850,6 +1930,12 @@ def main():
         if act["priority"] <= 3:
             q_txt = f"卖出 {act['suggested_qty']:,} 股" if act["side"] == "sell" else act["action"]
             print(f"  [P{act['priority']}] {act['code']} {act['name']} -> {q_txt} | {act['trigger_zone']} | 止损 {act['stop_line']}")
+
+    if a.notify or os.environ.get("DESK_NOTIFY") == "1":
+        from desk import notify as wecom_notify
+        wh = str((cfg.get("notify") or {}).get("wecom_webhook") or "").strip()
+        nres = wecom_notify.push_personal_plan(rep, webhook_url=wh)
+        print(f"WeCom pushed: ok={nres.get('ok')} chunks={nres.get('chunks')} bytes={nres.get('bytes')} target={nres.get('target')}")
 
     if a.size:
         code, entry_s, stop_s, target_s = a.size

@@ -113,21 +113,24 @@ uv run python -m desk.jobs watch --force
 
 ## 五、部署到 Google Cloud
 
-### 方式 A：Google Cloud Shell 零账单立即跑（推荐先试・无需手写 JSON）
+### 方式 A：Google Cloud Shell 零账单立即跑（推荐先试・无需手写 JSON・GitHub 自动热更新）
 
 打开 [Google Cloud Shell](https://shell.cloud.google.com/)，把本项目传上去或克隆后运行：
 
 ```bash
 bash deploy/cloudshell_run.sh
+# 如需每次打开 Cloud Shell 休眠重连后自动后台拉起 8080 服务，加 INSTALL_AUTOSTART=1：
+# INSTALL_AUTOSTART=1 bash deploy/cloudshell_run.sh
 # 可选：若已在终端设置 GEMINI_API_KEY，网页上传截图可直接免填 Key；不设也可在网页填 Key 或用免 Key 文本粘贴
 # GEMINI_API_KEY="your-key" bash deploy/cloudshell_run.sh
 # 若要体验全市场/核心池纸面回测与研究台：UNIVERSE=core MODE=paper bash deploy/cloudshell_run.sh
 ```
 
 脚本会自动安装 `uv` 并在 `8080` 端口启动个人交互工作台；点击 Cloud Shell 右上角 **Web Preview → Preview on port 8080**：
+- **GitHub 自动热更新（无需再手动敲 `git pull`）**：脚本默认启用 `AUTO_UPDATE=1`，每 `30` 秒后台检查一次 `origin/main`，只要仓库有新推送便自动拉取代码、重算本地个人看板（不影响 `paper/` 与 `reports/` 私有文件）并热重启 `8080` 服务，您只需刷新浏览器页面即可。（注：Google Cloud Shell 在无操作约 20 分钟后会按平台规则休眠；若配了 `INSTALL_AUTOSTART=1`，下次重连会自动拉起服务。）
 - **首次打开（无需编写任何 JSON 文件）**：直接进入引导建仓页，支持 **拖入 / 选择 / `Ctrl+V` 粘贴同花顺或券商「持仓」截图（最多 5 张，多页自动去重、跳过 0 股清仓与非 A 股、按实时行情修正成本/现价顺序）**，或切到 **「粘贴文本 / 表格（免 Key）」** 导入后一键保存。
 - **保存后（约 5～15 秒）**：自动仅拉取您关注个股的日线与四大基准指数，刷新出 **15% 硬地板、2×ATR 止损防线、高相关冗余对与次日 P1–P4 操作指导清单**。
-- **日常每次交易后**：直接在看板顶部点 **「📸 上传截图更新持仓」**、**「✏️ 编辑持仓 / 自选」** 或 **「🔄 刷新行情与清单」**，全程在网页完成闭环。
+- **日常每次交易与企微推送**：在看板顶部可点 **「📸 上传截图更新持仓」**、**「✏️ 编辑持仓 / 自选」**、**「🔄 刷新行情与清单」** 或 **「📨 推送企微」**（在编辑表单填入企业微信群机器人 Webhook 并勾选自动推送，即可每次保存/刷新同步发手机群）。
 
 ### 方式 B：Google Cloud Run + Cloud Scheduler 全天候托管（合上电脑也自动跑）
 
@@ -177,13 +180,15 @@ chmod a-w risk/engine.py risk/limits.md
 如果你只做少数重点板块与几只持仓股、全部人工下单，不需要开启全市场纸面流水线或任何券商接口：
 
 1. **网页端免 JSON 使用（推荐）**：在 Cloud Shell 或本机运行 `bash deploy/cloudshell_run.sh`（或直接运行 `uv run python desk/serve.py`）并打开网页，拖入/`Ctrl+V` 粘贴同花顺持仓截图，或粘贴文本/PC 表格，核对表格后点 **「确认保存并生成次日操作指导」** 即可自动维护被 `.gitignore` 隔离的 `paper/state/my_desk.json` 与 `reports/my_action_plan.md`。
-2. **命令行运行 / 离线批处理（可选）**：
+2. **命令行运行 / 企微 Webhook 推送（可选）**：
    ```bash
    # 从截图或文本解析校验（可配合 --offline）
    uv run python -m desk.screenshot --image shot1.png shot2.png
    uv run python -m desk.screenshot --text "平安银行 11.5 5000股；可用资金 10万"
-   # 基于已保存配置重算次日操作指导与风控报告
-   uv run python -m desk.personal
+   # 基于已保存配置重算次日操作指导，并立即推送企微群机器人（也可单独设 WECOM_WEBHOOK_URL）
+   uv run python -m desk.personal --notify
+   # 单独测试/预览企微推送格式（Webhook 示例：https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY）
+   uv run python -m desk.notify --dry-run
    # 试算单笔新开仓建议股数（仅输出给人工参考）
    uv run python -m desk.personal --size 300750 210.0 195.0 235.0
    ```

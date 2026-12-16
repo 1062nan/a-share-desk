@@ -11,6 +11,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 from typing import Any
@@ -20,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from desk import personal, screenshot  # noqa: E402
+from desk import notify, personal, screenshot  # noqa: E402
 
 REPORTS = Path(os.environ.get("DESK_REPORTS", ROOT / "reports"))
 STATE = Path(os.environ.get("DESK_STATE", ROOT / "paper" / "state"))
@@ -40,6 +41,18 @@ def ui_write_enabled() -> bool:
 
 def _has_env_gemini_key() -> bool:
     return bool(os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("GOOGLE_API_KEY", "").strip())
+
+
+def _git_short_commit() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        return out.decode("utf-8", errors="ignore").strip()
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 class DeskServer(ThreadingHTTPServer):
@@ -151,12 +164,18 @@ class DeskHandler(SimpleHTTPRequestHandler):
                 or os.environ.get("GEMINI_MODEL", "").strip()
                 or screenshot.DEFAULT_VISION_MODEL
             )
+            has_wh = bool(
+                ((cfg or {}).get("notify") or {}).get("wecom_webhook")
+                or os.environ.get("WECOM_WEBHOOK_URL", "").strip()
+            )
             self._send_json({
                 "ok": True,
                 "ui_write_enabled": write_ok,
                 "has_config": (self.server.state_dir / "my_desk.json").exists(),
                 "has_dashboard": (reports_dir / "my_dashboard.html").exists(),
                 "has_env_gemini_key": _has_env_gemini_key(),
+                "has_wecom_webhook": has_wh,
+                "git_commit": _git_short_commit(),
                 "vision_model": vision_model,
                 "config": cfg,
                 "action_plan_md": plan_md,
@@ -304,6 +323,8 @@ class DeskHandler(SimpleHTTPRequestHandler):
 
             if path == "/api/personal/save":
                 cfg = body.get("config") if isinstance(body.get("config"), dict) else body
+                raw_sn = body.get("send_notify")
+                send_notify = bool(raw_sn) if raw_sn is not None else None
                 with _WRITE_LOCK:
                     saved = personal.save_and_rebuild_personal(
                         cfg,
@@ -313,6 +334,7 @@ class DeskHandler(SimpleHTTPRequestHandler):
                         refresh_history=bool(body.get("refresh_history", False)),
                         reset_baseline=bool(body.get("reset_baseline", False)),
                         live=self.server.live,
+                        send_notify=send_notify,
                     )
                 rep = saved["report"]
                 self._send_json({
@@ -320,6 +342,7 @@ class DeskHandler(SimpleHTTPRequestHandler):
                     "account": rep["account"],
                     "next_day_plan": rep["next_day_plan"],
                     "fetch": saved["fetch"],
+                    "notify": saved.get("notify"),
                     "redirect": "/my",
                 })
                 return
@@ -328,6 +351,8 @@ class DeskHandler(SimpleHTTPRequestHandler):
                 cfg = self._load_existing_cfg()
                 if not cfg:
                     raise ValueError("尚未保存任何个人持仓配置，请先上传截图或填写持仓。")
+                raw_sn = body.get("send_notify")
+                send_notify = bool(raw_sn) if raw_sn is not None else None
                 with _WRITE_LOCK:
                     saved = personal.save_and_rebuild_personal(
                         cfg,
@@ -337,6 +362,7 @@ class DeskHandler(SimpleHTTPRequestHandler):
                         refresh_history=bool(body.get("refresh_history", False)),
                         reset_baseline=False,
                         live=self.server.live,
+                        send_notify=send_notify,
                     )
                 rep = saved["report"]
                 self._send_json({
@@ -344,8 +370,23 @@ class DeskHandler(SimpleHTTPRequestHandler):
                     "account": rep["account"],
                     "next_day_plan": rep["next_day_plan"],
                     "fetch": saved["fetch"],
+                    "notify": saved.get("notify"),
                     "redirect": "/my",
                 })
+                return
+
+            if path == "/api/personal/notify":
+                cfg = self._load_existing_cfg()
+                wh = str(body.get("wecom_webhook") or ((cfg or {}).get("notify") or {}).get("wecom_webhook") or "").strip()
+                rep_json = self.server.reports_dir / "my_desk.json"
+                if rep_json.exists():
+                    rep = json.loads(rep_json.read_text(encoding="utf-8"))
+                elif cfg:
+                    rep = personal.analyze_personal(cfg, data_dir=self.server.data_dir, live=self.server.live)
+                else:
+                    raise ValueError("尚未初始化个人持仓，无法生成操作指导。")
+                out = notify.push_personal_plan(rep, webhook_url=wh)
+                self._send_json(out)
                 return
 
             self.send_error(404)

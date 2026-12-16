@@ -25,7 +25,7 @@ def brief(desk: dict) -> str | None:
                                           "fills", "data_health", "plumbing_test", "paper_strategy")}
         slim["strategies"] = [{k: s.get(k) for k in ("strategy", "verdict", "reasons")} for s in desk.get("strategies", [])]
         r = client.models.generate_content(
-            model=os.environ.get("GEMINI_MODEL", "gemini-flash-latest"),
+            model=os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"),
             contents=PROMPT.format(payload=json.dumps(slim, ensure_ascii=False, default=str)[:60000]),
         )
         return (r.text or "").strip() or None
