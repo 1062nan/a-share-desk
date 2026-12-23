@@ -7,6 +7,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
+import html as html_lib
+from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -16,7 +20,7 @@ import sys
 import threading
 import time
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -28,6 +32,10 @@ REPORTS = Path(os.environ.get("DESK_REPORTS", ROOT / "reports"))
 STATE = Path(os.environ.get("DESK_STATE", ROOT / "paper" / "state"))
 DATA = Path(os.environ.get("DESK_DATA", ROOT / "data"))
 MAX_BODY_BYTES = 25 * 1024 * 1024
+AUTH_COOKIE_NAME = "ashare_desk_auth"
+AUTH_COOKIE_MAX_AGE = 30 * 86400
+AUTH_FAIL_WINDOW_SEC = 300
+AUTH_FAIL_MAX = 10
 _WRITE_LOCK = threading.Lock()
 
 
@@ -59,6 +67,82 @@ def _git_short_commit() -> str:
         return ""
 
 
+def _auth_key(password: str) -> bytes:
+    return hashlib.sha256(f"ashare-desk-session:{password}".encode("utf-8")).digest()
+
+
+def _make_auth_token(password: str, now_ts: int | None = None) -> str:
+    exp = int(now_ts if now_ts is not None else time.time()) + AUTH_COOKIE_MAX_AGE
+    sig = hmac.new(_auth_key(password), f"v1:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def _verify_auth_token(token: str, password: str, now_ts: int | None = None) -> bool:
+    if not token or not password or "." not in token:
+        return False
+    exp_s, sig = token.split(".", 1)
+    if not exp_s.isdigit():
+        return False
+    exp = int(exp_s)
+    now_i = int(now_ts if now_ts is not None else time.time())
+    if exp <= now_i:
+        return False
+    expected = hmac.new(_auth_key(password), f"v1:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def _safe_next_path(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s.startswith("/") or s.startswith("//") or "\r" in s or "\n" in s:
+        return "/"
+    return s
+
+
+def _render_login_html(next_path: str = "/", error: str = "") -> str:
+    safe_next = html_lib.escape(_safe_next_path(next_path), quote=True)
+    err_block = (
+        f'<div class="err">{html_lib.escape(error)}</div>'
+        if error
+        else ""
+    )
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 — A 股个人交易台</title>
+<style>
+:root {{ --bg:#0d1117; --panel:#141a23; --border:#242d3c; --text:#e6edf5; --muted:#8b95a7; --accent:#3b82f6; --err:#ff8589; }}
+* {{ box-sizing:border-box; }}
+body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px;
+  background:var(--bg); color:var(--text); font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; }}
+.card {{ width:100%; max-width:360px; background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:24px; }}
+h1 {{ margin:0 0 6px; font-size:18px; }}
+p {{ margin:0 0 18px; color:var(--muted); font-size:12px; }}
+label {{ display:block; font-size:12px; color:var(--muted); margin-bottom:6px; }}
+input[type=password] {{ width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--border);
+  background:#0f141b; color:var(--text); font-size:14px; outline:none; }}
+input[type=password]:focus {{ border-color:var(--accent); }}
+button {{ width:100%; margin-top:14px; padding:10px; border:none; border-radius:8px;
+  background:var(--accent); color:#fff; font-size:14px; font-weight:600; cursor:pointer; }}
+button:hover {{ filter:brightness(1.08); }}
+.err {{ margin-bottom:12px; padding:8px 10px; border-radius:6px; border:1px solid rgba(229,72,77,.6);
+  background:rgba(229,72,77,.14); color:var(--err); font-size:12px; }}
+</style>
+</head>
+<body>
+  <form class="card" method="post" action="/login">
+    <h1>🔒 A 股个人交易台</h1>
+    <p>请输入访问密码（验证后 30 天内免登录，手机与电脑均可直接收藏访问）。</p>
+    {err_block}
+    <input type="hidden" name="next" value="{safe_next}">
+    <label for="pw">访问密码</label>
+    <input id="pw" name="password" type="password" autocomplete="current-password" autofocus required placeholder="输入密码">
+    <button type="submit">进入交易台</button>
+  </form>
+</body>
+</html>"""
+
+
 class DeskServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
@@ -72,12 +156,16 @@ class DeskServer(ThreadingHTTPServer):
         data_dir: Path,
         write_enabled: bool,
         live: bool = True,
+        access_password: str = "",
     ):
         self.reports_dir = Path(reports_dir)
         self.state_dir = Path(state_dir)
         self.data_dir = Path(data_dir)
         self.write_enabled = bool(write_enabled)
         self.live = bool(live)
+        self.access_password = str(access_password or "").strip()
+        self._auth_fails: dict[str, list[float]] = {}
+        self._auth_lock = threading.Lock()
         super().__init__(server_address, RequestHandlerClass)
 
 
@@ -153,11 +241,161 @@ class DeskHandler(SimpleHTTPRequestHandler):
             self._no_store = True
         super().do_GET()
 
+    def _client_ip(self) -> str:
+        xff = self.headers.get("X-Forwarded-For", "").strip()
+        if xff:
+            return xff.split(",", 1)[0].strip() or "unknown"
+        return str(self.client_address[0]) if self.client_address else "unknown"
+
+    def _is_https(self) -> bool:
+        return self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https" or bool(os.environ.get("K_SERVICE"))
+
+    def _cookie_header(self, value: str, max_age: int) -> str:
+        parts = [f"{AUTH_COOKIE_NAME}={value}", "Path=/", f"Max-Age={max_age}", "HttpOnly", "SameSite=Lax"]
+        if self._is_https():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _is_authenticated(self) -> bool:
+        pw = self.server.access_password
+        if not pw:
+            return True
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return False
+        jar = SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:  # noqa: BLE001
+            return False
+        morsel = jar.get(AUTH_COOKIE_NAME)
+        return bool(morsel and _verify_auth_token(morsel.value, pw))
+
+    def _send_redirect(self, location: str, status: int = 302, extra_headers: list[tuple[str, str]] | None = None) -> None:
+        self._no_store = True
+        self.send_response(status)
+        self.send_header("Location", location)
+        for hk, hv in extra_headers or []:
+            self.send_header(hk, hv)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _check_rate_limited(self, ip: str) -> bool:
+        now_m = time.monotonic()
+        with self.server._auth_lock:
+            hist = [ts for ts in self.server._auth_fails.get(ip, []) if now_m - ts < AUTH_FAIL_WINDOW_SEC]
+            self.server._auth_fails[ip] = hist
+            return len(hist) >= AUTH_FAIL_MAX
+
+    def _record_auth_fail(self, ip: str) -> None:
+        now_m = time.monotonic()
+        with self.server._auth_lock:
+            hist = [ts for ts in self.server._auth_fails.get(ip, []) if now_m - ts < AUTH_FAIL_WINDOW_SEC]
+            hist.append(now_m)
+            self.server._auth_fails[ip] = hist
+
+    def _clear_auth_fails(self, ip: str) -> None:
+        with self.server._auth_lock:
+            self.server._auth_fails.pop(ip, None)
+
+    def _handle_login_post(self) -> None:
+        if not self.server.access_password:
+            self._send_redirect("/", status=303)
+            return
+        ip = self._client_ip()
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        is_json = "application/json" in ctype
+        if self._check_rate_limited(ip):
+            msg = "登录尝试过于频繁，请 5 分钟后再试"
+            if is_json:
+                self._send_json({"ok": False, "error": msg}, status=429)
+            else:
+                self._send_html(_render_login_html("/", error=msg), status=429)
+            return
+
+        raw_len = self.headers.get("Content-Length") or "0"
+        try:
+            length = int(raw_len)
+        except ValueError:
+            length = -1
+        if length < 0 or length > 4096:
+            msg = "请求体无效"
+            if is_json:
+                self._send_json({"ok": False, "error": msg}, status=400)
+            else:
+                self._send_html(_render_login_html("/", error=msg), status=400)
+            return
+
+        raw_body = self.rfile.read(length).decode("utf-8", errors="ignore") if length else ""
+        pw = ""
+        nxt = "/"
+        if is_json:
+            try:
+                obj = json.loads(raw_body or "{}")
+                if isinstance(obj, dict):
+                    pw = str(obj.get("password") or "")
+                    nxt = _safe_next_path(str(obj.get("next") or "/"))
+            except Exception:  # noqa: BLE001
+                pw = ""
+        else:
+            form = parse_qs(raw_body, keep_blank_values=True)
+            pw = (form.get("password") or [""])[0]
+            nxt = _safe_next_path((form.get("next") or ["/"])[0])
+
+        if hmac.compare_digest(pw.encode("utf-8"), self.server.access_password.encode("utf-8")):
+            self._clear_auth_fails(ip)
+            tok = _make_auth_token(self.server.access_password)
+            sc = self._cookie_header(tok, AUTH_COOKIE_MAX_AGE)
+            if is_json:
+                body = json.dumps({"ok": True, "redirect": nxt}, ensure_ascii=False).encode("utf-8")
+                self._no_store = True
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Set-Cookie", sc)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self._send_redirect(nxt, status=303, extra_headers=[("Set-Cookie", sc)])
+            return
+
+        self._record_auth_fail(ip)
+        err_msg = "密码不正确，请重试"
+        if is_json:
+            self._send_json({"ok": False, "error": err_msg}, status=401)
+        else:
+            self._send_html(_render_login_html(nxt, error=err_msg), status=401)
+
     def do_GET(self) -> None:
         parsed = urlsplit(self.path)
         path = parsed.path
         reports_dir = self.server.reports_dir
         write_ok = self.server.write_enabled
+
+        if path == "/healthz":
+            self._send_json({"ok": True})
+            return
+
+        if path == "/login":
+            qs = parse_qs(parsed.query)
+            nxt = _safe_next_path((qs.get("next") or ["/"])[0])
+            if not self.server.access_password or self._is_authenticated():
+                self._send_redirect(nxt, status=302)
+                return
+            self._send_html(_render_login_html(nxt))
+            return
+
+        if path == "/logout":
+            target = "/login" if self.server.access_password else "/"
+            self._send_redirect(target, status=303, extra_headers=[("Set-Cookie", self._cookie_header("", 0))])
+            return
+
+        if not self._is_authenticated():
+            if path.startswith("/api/"):
+                self._send_json({"ok": False, "error": "请先登录交易台"}, status=401)
+            else:
+                self._send_redirect(f"/login?next={quote(self.path, safe='/?=&')}", status=302)
+            return
 
         if path == "/api/personal/state":
             cfg = self._load_existing_cfg() if write_ok else None
@@ -174,6 +412,7 @@ class DeskHandler(SimpleHTTPRequestHandler):
             )
             self._send_json({
                 "ok": True,
+                "auth_enabled": bool(self.server.access_password),
                 "ui_write_enabled": write_ok,
                 "has_config": (self.server.state_dir / "my_desk.json").exists(),
                 "has_dashboard": (reports_dir / "my_dashboard.html").exists(),
@@ -261,8 +500,18 @@ class DeskHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
+        if path == "/login":
+            self._handle_login_post()
+            return
+        if path == "/logout":
+            target = "/login" if self.server.access_password else "/"
+            self._send_redirect(target, status=303, extra_headers=[("Set-Cookie", self._cookie_header("", 0))])
+            return
         if not path.startswith("/api/personal/"):
             self.send_error(405)
+            return
+        if not self._is_authenticated():
+            self._send_json({"ok": False, "error": "请先登录交易台"}, status=401)
             return
         if not self.server.write_enabled:
             self._send_json({"ok": False, "error": "只读模式已禁用网页修改（请设置 DESK_ENABLE_UI_WRITE=1）"}, status=403)
@@ -423,12 +672,14 @@ def create_server(
     data_dir: Path | None = None,
     write_enabled: bool | None = None,
     live: bool = True,
+    access_password: str | None = None,
 ) -> DeskServer:
     rep = Path(reports_dir) if reports_dir is not None else REPORTS
     st = Path(state_dir) if state_dir is not None else STATE
     dt = Path(data_dir) if data_dir is not None else DATA
     rep.mkdir(parents=True, exist_ok=True)
     w_ok = ui_write_enabled() if write_enabled is None else bool(write_enabled)
+    pw = os.environ.get("DESK_ACCESS_PASSWORD", "").strip() if access_password is None else str(access_password).strip()
 
     class _BoundHandler(DeskHandler):
         def __init__(self, *args: Any, **kwargs: Any):
@@ -442,6 +693,7 @@ def create_server(
         data_dir=dt,
         write_enabled=w_ok,
         live=live,
+        access_password=pw,
     )
 
 

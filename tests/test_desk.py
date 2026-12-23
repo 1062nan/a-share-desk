@@ -1505,6 +1505,129 @@ def test_jobs_personal_cloud_run_tasks_and_commit_env(tmp_path, monkeypatch):
     assert serve._git_short_commit() == "abc1234"
 
 
+def test_serve_password_auth_cookie_and_rate_limit(tmp_path):
+    import threading
+    import requests
+    from desk import personal, serve
+
+    data_dir = tmp_path / "data"
+    state_dir = tmp_path / "state"
+    rep_dir = tmp_path / "reports"
+    _seed_generic_data(data_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "title": "密码登录测试",
+        "cash": 50000.0,
+        "limits": {"max_further_drawdown": 0.15, "target_max_positions": 3},
+        "holdings": [
+            {"code": "000001", "name": "平安银行", "sector": "金融", "qty": 2000, "cost": 12.0},
+        ],
+        "watchlist": [
+            {"code": "300750", "name": "宁德时代", "sector": "新能源"},
+        ],
+    }
+    personal.save_and_rebuild_personal(
+        cfg,
+        state_dir=state_dir,
+        data_dir=data_dir,
+        reports_dir=rep_dir,
+        refresh_history=False,
+        reset_baseline=True,
+        live=False,
+        send_notify=False,
+    )
+
+    srv = serve.create_server(
+        host="127.0.0.1",
+        port=0,
+        reports_dir=rep_dir,
+        state_dir=state_dir,
+        data_dir=data_dir,
+        write_enabled=True,
+        live=False,
+        access_password="my-test-pass-99",
+    )
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # 1) 健康检查放行
+        assert requests.get(f"{base}/healthz", timeout=5).status_code == 200
+
+        # 2) 未登录访问页面跳 /login，不泄露看板内容
+        r_root = requests.get(f"{base}/", allow_redirects=False, timeout=5)
+        assert r_root.status_code == 302
+        assert r_root.headers["Location"].startswith("/login")
+        assert "次日操作指导清单" not in r_root.text
+
+        # 3) 未登录访问 GET/POST API 均返回 401
+        assert requests.get(f"{base}/api/personal/state", timeout=5).status_code == 401
+        assert requests.post(f"{base}/api/personal/save", json={}, timeout=5).status_code == 401
+
+        # 4) 错误密码返回 401
+        r_bad = requests.post(
+            f"{base}/login",
+            data={"password": "wrong-password", "next": "/"},
+            headers={"X-Forwarded-For": "2.2.2.2"},
+            allow_redirects=False,
+            timeout=5,
+        )
+        assert r_bad.status_code == 401
+
+        # 5) 正确密码下发 HttpOnly Cookie 并 303 跳转
+        sess = requests.Session()
+        r_ok = sess.post(
+            f"{base}/login",
+            data={"password": "my-test-pass-99", "next": "/"},
+            headers={"X-Forwarded-For": "2.2.2.2"},
+            allow_redirects=False,
+            timeout=5,
+        )
+        assert r_ok.status_code == 303
+        set_cookie = r_ok.headers.get("Set-Cookie", "")
+        assert "ashare_desk_auth=" in set_cookie
+        assert "HttpOnly" in set_cookie
+
+        # 6) 携带 Cookie 正常访问首页与状态 API
+        r_dash = sess.get(f"{base}/", timeout=5)
+        assert r_dash.status_code == 200
+        assert "次日操作指导清单" in r_dash.text
+        r_state = sess.get(f"{base}/api/personal/state", timeout=5)
+        assert r_state.status_code == 200
+        assert r_state.json()["auth_enabled"] is True
+
+        # 7) 退出登录清除 Cookie 后 API 回到 401
+        r_out = sess.get(f"{base}/logout", allow_redirects=False, timeout=5)
+        assert r_out.status_code == 303
+        assert "Max-Age=0" in r_out.headers.get("Set-Cookie", "")
+        assert sess.get(f"{base}/api/personal/state", timeout=5).status_code == 401
+
+        # 8) 同一 IP 连续失败 10 次后第 11 次触发 429 限流
+        for _ in range(10):
+            r_try = requests.post(
+                f"{base}/login",
+                data={"password": "bad"},
+                headers={"X-Forwarded-For": "1.2.3.4"},
+                allow_redirects=False,
+                timeout=5,
+            )
+            assert r_try.status_code == 401
+        r_429 = requests.post(
+            f"{base}/login",
+            data={"password": "my-test-pass-99"},
+            headers={"X-Forwarded-For": "1.2.3.4"},
+            allow_redirects=False,
+            timeout=5,
+        )
+        assert r_429.status_code == 429
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+
 
 
 

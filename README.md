@@ -144,6 +144,7 @@ gcloud auth list && gcloud projects list
 EXPECTED_ACCOUNT=li bash deploy/deploy.sh YOUR_PROJECT_ID
 
 # 可选参数：
+#   ACCESS_PASSWORD="你的密码"   # 开启内置登录保护 + 固定永久 HTTPS 链接（手机/电脑直接收藏访问，免开 Cloud Shell）
 #   REGION=asia-east1          # 切换台湾免费层 Region（默认 asia-east2 香港）
 #   MODE=both                  # 同时部署个人盯盘 + 全市场纸面研究台
 #   MONITOR_INTERVAL=15        # 盘中监控频率（分钟，默认 15）
@@ -153,7 +154,7 @@ EXPECTED_ACCOUNT=li bash deploy/deploy.sh YOUR_PROJECT_ID
 
 脚本会自动完成：
 1. 校验当前激活 Google 账号（可选 `EXPECTED_ACCOUNT` 防误操作）并创建/复用私有 GCS 状态桶 `gs://YOUR_PROJECT_ID-ashare-desk`（挂载为 `/state`）。
-2. 自动把 Cloud Shell 本地 `paper/state/my_desk.json`、`monitor_state.json` 和 `data/` 同步到私有 GCS 桶（**绝不打进 Docker 镜像**）。
+2. 自动同步本地配置（默认 `SYNC_STATE=auto`：仅在 GCS 桶尚无 `my_desk.json` 时首次上传，防止覆盖云端后续通过网页修改的最新持仓；设 `SYNC_STATE=1` 可强制覆盖）。
 3. 创建最小权限服务账号 `desk-runner` 与 `desk-scheduler`（不含任何实盘或券商密钥）。
 4. 构建并推送容器镜像，部署 Cloud Run Jobs 与 Cloud Scheduler（北京时间）：
    - **个人盯盘模式（`MODE=personal` 或 `both`）**：
@@ -162,7 +163,7 @@ EXPECTED_ACCOUNT=li bash deploy/deploy.sh YOUR_PROJECT_ID
      - `desk-personal-monitor`：交易日 **09:00–15:59 每 `15` 分钟**（`*/15 9-15 * * 1-5`）— 实时行情 + 新闻公告监控与异动提醒
    - **全市场纸面模式（`MODE=paper` 或 `both`）**：
      - `desk-night`（**18:30**）/ `desk-premarket`（**08:45**）/ `desk-watch`（**每 30 分钟**）
-   - **`desk-dashboard` 服务**：Cloud Run 24/7 看板（默认 IAM 鉴权私有访问并开启个人工作台写入，通过 `gcloud run services proxy desk-dashboard --region asia-east2 --port 8080` 本地安全预览；若设 `PUBLIC_DASHBOARD=1` 会自动强制关闭网页写入）。
+   - **`desk-dashboard` 服务**：Cloud Run 24/7 看板。若设置 `ACCESS_PASSWORD`，密码存入 Secret Manager 并直接开放固定永久 `https://desk-dashboard-xxxx.a.run.app` 链接（30 天 `HttpOnly` Cookie + 登录防爆破限流，支持完整截图/编辑/推送）；未设密码时默认 IAM 鉴权私有访问（通过 `gcloud run services proxy desk-dashboard --region asia-east2 --port 8080` 预览），若设 `PUBLIC_DASHBOARD=1` 会强制关闭网页写入。
 
 ---
 

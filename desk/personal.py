@@ -1709,6 +1709,10 @@ _WORKBENCH_JS = r"""
           vb.style.display = 'inline-block';
         }
       }
+      if (wbState.auth_enabled) {
+        const lo = document.getElementById('wb-logout-link');
+        if (lo) lo.style.display = 'inline-flex';
+      }
       if (wbState.has_env_gemini_key) {
         const b = document.getElementById('wb-env-key-badge');
         if (b) b.style.display = 'inline-block';
@@ -1924,6 +1928,7 @@ ul {{ margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:12px; }}
           <button type="button" class="wb-btn" onclick="wbRefreshNow(this)">🔄 刷新行情与清单</button>
           <button type="button" class="wb-btn" onclick="wbPushWecom(this)">📨 推送企微</button>
           <button type="button" class="wb-btn" onclick="wbRunMonitor(this)">📡 实时监控推企微</button>
+          <a id="wb-logout-link" class="wb-btn" href="/logout" style="display:none;">🔒 退出</a>
         </div>
       </div>
       <div class="small muted mono"><span id="wb-ver-badge" class="tag mono muted" style="display:none;margin-right:6px;"></span>下一交易日: {_esc(rep.get('next_trade_date'))} · 模式: {_esc(rep.get('mode'))} · {_esc(rep.get('generated_at'))}</div>
