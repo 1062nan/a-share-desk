@@ -75,13 +75,20 @@ echo "部署目标：account=${ACTIVE_ACCT} | project=${PROJECT} | region=${REGI
 
 gcloud config set project "$PROJECT"
 gcloud services enable run.googleapis.com cloudscheduler.googleapis.com cloudbuild.googleapis.com \
-  artifactregistry.googleapis.com secretmanager.googleapis.com storage.googleapis.com
+  artifactregistry.googleapis.com secretmanager.googleapis.com storage.googleapis.com iam.googleapis.com
 
 # 1) 私有状态桶：数据、个人持仓配置、纸面账本、报告全部放在 GCS（绝不打进镜像）
 gcloud storage buckets describe "gs://${BUCKET}" >/dev/null 2>&1 || \
   gcloud storage buckets create "gs://${BUCKET}" --location="$REGION" --uniform-bucket-level-access
 
-# 2) 最小权限服务账号：runner 仅读写此桶；scheduler 仅触发 Cloud Run Jobs
+# 2) 最小权限服务账号：runner 仅读写此桶；scheduler 仅触发 Cloud Run Jobs；补齐新项目默认 Cloud Build 账号权限
+PROJECT_NUMBER="$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')"
+BUILD_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+for role in roles/cloudbuild.builds.builder roles/storage.objectViewer roles/artifactregistry.writer roles/logging.logWriter; do
+  gcloud projects add-iam-policy-binding "$PROJECT" \
+    --member "serviceAccount:${BUILD_SA}" --role "$role" --condition=None >/dev/null
+done
+
 gcloud iam service-accounts describe "$RUNNER" >/dev/null 2>&1 || \
   gcloud iam service-accounts create desk-runner --display-name "A-share desk runner"
 gcloud iam service-accounts describe "$SCHED" >/dev/null 2>&1 || \
@@ -126,7 +133,11 @@ fi
 # 5) 构建容器镜像
 gcloud artifacts repositories describe "$REPO" --location "$REGION" >/dev/null 2>&1 || \
   gcloud artifacts repositories create "$REPO" --repository-format docker --location "$REGION"
-gcloud builds submit --tag "$IMAGE" .
+if ! gcloud builds submit --tag "$IMAGE" .; then
+  echo "等待新授权 IAM 生效（15 秒后自动重试一次 Cloud Build）..."
+  sleep 15
+  gcloud builds submit --tag "$IMAGE" .
+fi
 
 VOL=(--add-volume "name=state,type=cloud-storage,bucket=${BUCKET}" --add-volume-mount "volume=state,mount-path=/state")
 
