@@ -27,6 +27,7 @@ from risk import engine as risk  # noqa: E402
 
 TZ = ZoneInfo("Asia/Shanghai")
 DATA = engine.DATA
+STATE = Path(os.environ.get("DESK_STATE", ROOT / "paper" / "state"))
 REPORTS = Path(os.environ.get("DESK_REPORTS", ROOT / "reports"))
 RESULTS = Path(os.environ.get("DESK_RESULTS", ROOT / "backtests" / "results"))
 CFG = json.loads((ROOT / "desk" / "config.json").read_text())
@@ -443,11 +444,119 @@ def watch(force=False):
     log(json.dumps(w, ensure_ascii=False))
 
 
+def _is_trading_day(t: datetime, data_dir: Path) -> bool:
+    today = t.strftime("%Y-%m-%d")
+    cal_f = Path(data_dir) / "calendar.csv"
+    if cal_f.exists():
+        try:
+            cal = pd.read_csv(cal_f, usecols=["trade_date"], dtype=str)["trade_date"].dropna().tolist()
+            if cal and cal[0] <= today <= cal[-1]:
+                return today in set(cal)
+        except Exception:  # noqa: BLE001
+            pass
+    return t.weekday() < 5
+
+
+def personal_daily(
+    force: bool = False,
+    refresh_history: bool = False,
+    send_notify: bool = True,
+    *,
+    state_dir: Path | None = None,
+    data_dir: Path | None = None,
+    reports_dir: Path | None = None,
+    live: bool = True,
+) -> dict:
+    """个人盯盘每日定时任务（盘前刷新 / 收盘拉日线+推送次日操作指导）。"""
+    st = Path(state_dir) if state_dir is not None else STATE
+    dt = Path(data_dir) if data_dir is not None else DATA
+    rp = Path(reports_dir) if reports_dir is not None else REPORTS
+    t = now()
+    if not force and not _is_trading_day(t, dt):
+        log(f"{t:%Y-%m-%d} is not a trading day; skip personal-daily")
+        return {"ok": True, "skipped": True, "reason": "not_trading_day"}
+
+    cfg_path = st / "my_desk.json"
+    if not cfg_path.exists():
+        msg = f"my_desk.json not found: {cfg_path}"
+        log(msg)
+        return {"ok": False, "error": msg}
+
+    from desk import personal
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    saved = personal.save_and_rebuild_personal(
+        cfg,
+        state_dir=st,
+        data_dir=dt,
+        reports_dir=rp,
+        refresh_history=refresh_history,
+        reset_baseline=False,
+        live=live,
+        send_notify=send_notify,
+    )
+    rep = saved["report"]
+    acc = rep.get("account") or {}
+    actions = (rep.get("next_day_plan") or {}).get("actions") or []
+    notify_out = saved.get("notify") or {}
+    summary = {
+        "ok": True,
+        "skipped": False,
+        "date": t.strftime("%Y-%m-%d"),
+        "equity": acc.get("equity"),
+        "holdings_count": acc.get("holdings_count"),
+        "actions_count": len(actions),
+        "notify": notify_out,
+    }
+    log(json.dumps(summary, ensure_ascii=False))
+    return summary
+
+
+def personal_monitor(
+    force: bool = False,
+    push: bool = True,
+    *,
+    state_dir: Path | None = None,
+    data_dir: Path | None = None,
+    reports_dir: Path | None = None,
+    live: bool = True,
+) -> dict:
+    """个人盯盘盘中实时行情与新闻监控任务（供 Cloud Run Scheduler 按每 X 分钟触发）。"""
+    st = Path(state_dir) if state_dir is not None else STATE
+    dt = Path(data_dir) if data_dir is not None else DATA
+    rp = Path(reports_dir) if reports_dir is not None else REPORTS
+    from desk import monitor
+    res = monitor.run_monitor_cycle(
+        state_dir=st,
+        data_dir=dt,
+        reports_dir=rp,
+        force=force,
+        push=push,
+        live=live,
+    )
+    if res.get("skipped"):
+        log(f"personal-monitor skipped: {res.get('reason')}")
+    else:
+        log(json.dumps({
+            "ok": res.get("ok"),
+            "alerts": len(res.get("alerts") or []),
+            "new_news": res.get("new_news_count", 0),
+            "notify": res.get("notify"),
+        }, ensure_ascii=False))
+    return res
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("task", nargs="?", default=os.environ.get("DESK_TASK", "night"), choices=["night", "premarket", "watch"])
+    ap.add_argument(
+        "task",
+        nargs="?",
+        default=os.environ.get("DESK_TASK", "night"),
+        choices=["night", "premarket", "watch", "personal-daily", "personal-monitor"],
+    )
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--skip-fetch", action="store_true")
+    ap.add_argument("--refresh-history", action="store_true")
+    ap.add_argument("--no-notify", action="store_true")
     a = ap.parse_args()
     force = a.force or os.environ.get("DESK_FORCE") == "1"
     skip_fetch = a.skip_fetch or os.environ.get("DESK_SKIP_FETCH") == "1"
@@ -455,5 +564,11 @@ if __name__ == "__main__":
         night(force=force, skip_fetch=skip_fetch)
     elif a.task == "premarket":
         premarket(force=force)
-    else:
+    elif a.task == "watch":
         watch(force=force)
+    elif a.task == "personal-daily":
+        refresh_hist = a.refresh_history or os.environ.get("DESK_REFRESH_HISTORY") == "1"
+        send_n = (not a.no_notify) and (os.environ.get("DESK_NOTIFY", "1") != "0")
+        personal_daily(force=force, refresh_history=refresh_hist, send_notify=send_n)
+    else:
+        personal_monitor(force=force, push=not a.no_notify)

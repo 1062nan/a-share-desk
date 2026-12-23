@@ -134,28 +134,35 @@ bash deploy/cloudshell_run.sh
 
 ### 方式 B：Google Cloud Run + Cloud Scheduler 全天候托管（合上电脑也自动跑）
 
-在已开通计费的 Google Cloud 项目中执行（在 Cloud Shell 里运行最佳）：
+在已开通计费的 Google Cloud 项目中执行（在已完成持仓配置的 Cloud Shell 里运行最佳）：
 
 ```bash
-# 默认部署在 asia-east2（香港，离 A 股数据源延迟最低）；若优先用免费额度层 Region 可设 REGION=asia-east1（台湾）
-bash deploy/deploy.sh YOUR_PROJECT_ID
+# 先核对当前激活账号与项目 ID
+gcloud auth list && gcloud projects list
 
-# 可选：若需要 Gemini 生成晨报文字，传 GEMINI_API_KEY（纯代码模板不传也能完整运行）
-GEMINI_API_KEY="your-key" bash deploy/deploy.sh YOUR_PROJECT_ID
+# 默认在存在 paper/state/my_desk.json 时自动启用 MODE=personal，并校验账号包含指定关键字
+EXPECTED_ACCOUNT=li bash deploy/deploy.sh YOUR_PROJECT_ID
+
+# 可选参数：
+#   REGION=asia-east1          # 切换台湾免费层 Region（默认 asia-east2 香港）
+#   MODE=both                  # 同时部署个人盯盘 + 全市场纸面研究台
+#   MONITOR_INTERVAL=15        # 盘中监控频率（分钟，默认 15）
+#   GEMINI_API_KEY="AIza..."   # 存入 Secret Manager 供云端截图识别或晨报使用
+#   TEST_NOTIFY=1              # 部署预热时立刻发一条企微测试卡片
 ```
 
 脚本会自动完成：
-1. 创建 GCS 状态桶 `gs://YOUR_PROJECT_ID-ashare-desk` 挂载为 `/state`（存放行情、纸面账本 `paper/state/`、报告 `reports/`，与镜像完全解耦）。
-2. 创建最小权限服务账号 `desk-runner` 与 `desk-scheduler`（不含任何实盘或券商密钥）。
-3. 构建并推送容器镜像，部署 3 个 Cloud Run Jobs 与 1 个只读看板 Service：
-   - `desk-night`：交易日 **18:30 北京时间**（`30 18 * * 1-5`）— 更新数据 → 撮合昨日提议 → 收盘估值 → 代码级熔断检查 → 研究监控 → 经风控墙生成明日提议
-   - `desk-premarket`：交易日 **08:45 北京时间**（`45 8 * * 1-5`）— 生成盘前晨报
-   - `desk-watch`：交易日盘中 **每 30 分钟**（`*/30 9-15 * * 1-5`）— 腾讯实时行情心跳与盘中回撤盯盘
-   - `desk-dashboard`：只读 HTTP 看板（默认关闭网页修改 `DESK_ENABLE_UI_WRITE=0` 且需 IAM 鉴权，通过 `gcloud run services proxy desk-dashboard --region asia-east2 --port 8080` 本地安全预览；若需公网链接可设 `PUBLIC_DASHBOARD=1`）
-4. **加速首次云端初始化（可选）**：可在运行 `deploy.sh` 之前先把本地拉好的 `data/` 同步到桶里，免去云端首跑 5 分钟拉数据：
-   ```bash
-   gcloud storage rsync -r data/ gs://YOUR_PROJECT_ID-ashare-desk/data/
-   ```
+1. 校验当前激活 Google 账号（可选 `EXPECTED_ACCOUNT` 防误操作）并创建/复用私有 GCS 状态桶 `gs://YOUR_PROJECT_ID-ashare-desk`（挂载为 `/state`）。
+2. 自动把 Cloud Shell 本地 `paper/state/my_desk.json`、`monitor_state.json` 和 `data/` 同步到私有 GCS 桶（**绝不打进 Docker 镜像**）。
+3. 创建最小权限服务账号 `desk-runner` 与 `desk-scheduler`（不含任何实盘或券商密钥）。
+4. 构建并推送容器镜像，部署 Cloud Run Jobs 与 Cloud Scheduler（北京时间）：
+   - **个人盯盘模式（`MODE=personal` 或 `both`）**：
+     - `desk-personal-premarket`：交易日 **08:50**（`50 8 * * 1-5`）— 刷新盘前操作指导并推送企微
+     - `desk-personal-close`：交易日 **15:35**（`35 15 * * 1-5`）— 增量拉取最新日线并推送次日清单
+     - `desk-personal-monitor`：交易日 **09:00–15:59 每 `15` 分钟**（`*/15 9-15 * * 1-5`）— 实时行情 + 新闻公告监控与异动提醒
+   - **全市场纸面模式（`MODE=paper` 或 `both`）**：
+     - `desk-night`（**18:30**）/ `desk-premarket`（**08:45**）/ `desk-watch`（**每 30 分钟**）
+   - **`desk-dashboard` 服务**：Cloud Run 24/7 看板（默认 IAM 鉴权私有访问并开启个人工作台写入，通过 `gcloud run services proxy desk-dashboard --region asia-east2 --port 8080` 本地安全预览；若设 `PUBLIC_DASHBOARD=1` 会自动强制关闭网页写入）。
 
 ---
 

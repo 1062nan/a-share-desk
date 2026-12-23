@@ -45,6 +45,9 @@ def _has_env_gemini_key() -> bool:
 
 
 def _git_short_commit() -> str:
+    env_sha = os.environ.get("DESK_GIT_COMMIT", "").strip()
+    if env_sha:
+        return env_sha
     try:
         out = subprocess.check_output(
             ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
@@ -483,7 +486,7 @@ def start_monitor_thread(srv: DeskServer) -> threading.Thread:
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
     srv = create_server(host="0.0.0.0", port=port)
-    if srv.write_enabled:
+    if srv.write_enabled and (not os.environ.get("K_SERVICE") or os.environ.get("DESK_ENABLE_BG_MONITOR") == "1"):
         start_monitor_thread(srv)
     print(f"serving {srv.reports_dir} on :{port} (ui_write={srv.write_enabled})", flush=True)
     srv.serve_forever()

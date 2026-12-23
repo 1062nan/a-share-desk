@@ -1422,6 +1422,90 @@ def test_screenshot_pnl_tolerance_and_qq_smartbox_fallback(tmp_path, monkeypatch
     assert hit["warning"] == ""
 
 
+def test_jobs_personal_cloud_run_tasks_and_commit_env(tmp_path, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from desk import jobs, notify, serve
+
+    data_dir = tmp_path / "data"
+    state_dir = tmp_path / "state"
+    rep_dir = tmp_path / "reports"
+    _seed_generic_data(data_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    demo_hook = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=cloudrun-demo-key-5678"
+    (state_dir / "my_desk.json").write_text(
+        json.dumps(
+            {
+                "title": "云端个人盯盘测试",
+                "cash": 50000.0,
+                "limits": {"max_further_drawdown": 0.15, "target_max_positions": 3},
+                "holdings": [
+                    {"code": "000001", "name": "平安银行", "sector": "金融", "qty": 2000, "cost": 12.0},
+                ],
+                "watchlist": [
+                    {"code": "300750", "name": "宁德时代", "sector": "新能源"},
+                ],
+                "notify": {"wecom_webhook": demo_hook, "auto_push": True},
+                "monitor": {"enabled": True, "interval_minutes": 15, "only_on_alert": True, "trading_hours_only": True},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    sent_urls: list[str] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"errcode": 0, "errmsg": "ok"}
+
+    monkeypatch.setattr(notify.requests, "post", lambda url, *a, **kw: (sent_urls.append(url), _FakeResp())[1])
+
+    # 1) 非交易日（周日）未加 force 时自动跳过
+    sunday = datetime(2026, 12, 13, 8, 50, tzinfo=ZoneInfo("Asia/Shanghai"))
+    monkeypatch.setattr(jobs, "now", lambda: sunday)
+    skip_res = jobs.personal_daily(force=False, state_dir=state_dir, data_dir=data_dir, reports_dir=rep_dir, live=False)
+    assert skip_res["ok"] is True and skip_res["skipped"] is True
+    assert sent_urls == []
+
+    # 2) force=True 生成看板并推送企微（不泄露原始 key）
+    d_res = jobs.personal_daily(
+        force=True,
+        refresh_history=False,
+        send_notify=True,
+        state_dir=state_dir,
+        data_dir=data_dir,
+        reports_dir=rep_dir,
+        live=False,
+    )
+    assert d_res["ok"] is True and d_res["notify"]["sent"] is True and d_res["notify"]["ok"] is True
+    assert (rep_dir / "my_dashboard.html").exists()
+    assert "cloudrun-demo-key-5678" not in json.dumps(d_res, ensure_ascii=False)
+    assert sent_urls == [demo_hook]
+
+    # 3) personal_monitor force=True 生成 my_monitor.json 且不泄露原始 key
+    m_res = jobs.personal_monitor(
+        force=True,
+        push=True,
+        state_dir=state_dir,
+        data_dir=data_dir,
+        reports_dir=rep_dir,
+        live=False,
+    )
+    assert m_res["ok"] is True and m_res["notify"]["sent"] is True
+    assert "cloudrun-demo-key-5678" not in (rep_dir / "my_monitor.json").read_text(encoding="utf-8")
+
+    # 4) Cloud Run 容器内无 .git 时支持 DESK_GIT_COMMIT 展示版本
+    monkeypatch.setenv("DESK_GIT_COMMIT", "abc1234")
+    assert serve._git_short_commit() == "abc1234"
+
+
+
 
 
 
