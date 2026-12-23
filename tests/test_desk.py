@@ -875,6 +875,7 @@ def test_serve_workbench_onboarding_save_refresh_and_readonly(tmp_path, monkeypa
 
         r_dash = requests.get(f"{base}/", timeout=5)
         assert r_dash.status_code == 200 and "次日操作指导清单" in r_dash.text and "上传截图更新持仓" in r_dash.text
+        assert "推操作清单到企微" in r_dash.text and "查盘中异动+新闻推企微" in r_dash.text
 
         r_ref = requests.post(f"{base}/api/personal/refresh", json={}, timeout=10)
         assert r_ref.status_code == 200 and r_ref.json()["ok"] is True
@@ -1621,6 +1622,68 @@ def test_serve_password_auth_cookie_and_rate_limit(tmp_path):
             timeout=5,
         )
         assert r_429.status_code == 429
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+def test_serve_renders_fresh_html_from_my_desk_json(tmp_path):
+    import threading
+    import requests
+    from desk import personal, serve
+
+    data_dir = tmp_path / "data"
+    state_dir = tmp_path / "state"
+    rep_dir = tmp_path / "reports"
+    _seed_generic_data(data_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "title": "动态渲染测试",
+        "cash": 50000.0,
+        "limits": {"max_further_drawdown": 0.15, "target_max_positions": 3},
+        "holdings": [
+            {"code": "000001", "name": "平安银行", "sector": "金融", "qty": 2000, "cost": 12.0},
+        ],
+        "watchlist": [
+            {"code": "300750", "name": "宁德时代", "sector": "新能源"},
+        ],
+    }
+    personal.save_and_rebuild_personal(
+        cfg,
+        state_dir=state_dir,
+        data_dir=data_dir,
+        reports_dir=rep_dir,
+        refresh_history=False,
+        reset_baseline=True,
+        live=False,
+        send_notify=False,
+    )
+
+    # 模拟 GCS 上残留的旧模板 HTML，验证服务重启/滚动后仍会用 my_desk.json 动态渲染最新按钮与界面
+    (rep_dir / "my_dashboard.html").write_text("<html>STALE_OLD_TEMPLATE</html>", encoding="utf-8")
+
+    srv = serve.create_server(
+        host="127.0.0.1",
+        port=0,
+        reports_dir=rep_dir,
+        state_dir=state_dir,
+        data_dir=data_dir,
+        write_enabled=True,
+        live=False,
+        access_password="",
+    )
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        for path in ("/", "/my"):
+            r = requests.get(f"{base}{path}", timeout=5)
+            assert r.status_code == 200
+            assert "STALE_OLD_TEMPLATE" not in r.text
+            assert "推操作清单到企微" in r.text
+            assert "查盘中异动+新闻推企微" in r.text
     finally:
         srv.shutdown()
         srv.server_close()

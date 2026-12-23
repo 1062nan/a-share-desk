@@ -241,6 +241,21 @@ class DeskHandler(SimpleHTTPRequestHandler):
             self._no_store = True
         super().do_GET()
 
+    def _serve_personal_dashboard(self) -> bool:
+        rep_json = self.server.reports_dir / "my_desk.json"
+        if rep_json.exists():
+            try:
+                rep = json.loads(rep_json.read_text(encoding="utf-8"))
+                if isinstance(rep, dict) and "account" in rep and "next_day_plan" in rep:
+                    self._send_html(personal.render_html(rep))
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        if (self.server.reports_dir / "my_dashboard.html").exists():
+            self._serve_report_file("my_dashboard.html")
+            return True
+        return False
+
     def _client_ip(self) -> str:
         xff = self.headers.get("X-Forwarded-For", "").strip()
         if xff:
@@ -415,7 +430,7 @@ class DeskHandler(SimpleHTTPRequestHandler):
                 "auth_enabled": bool(self.server.access_password),
                 "ui_write_enabled": write_ok,
                 "has_config": (self.server.state_dir / "my_desk.json").exists(),
-                "has_dashboard": (reports_dir / "my_dashboard.html").exists(),
+                "has_dashboard": (reports_dir / "my_desk.json").exists() or (reports_dir / "my_dashboard.html").exists(),
                 "has_env_gemini_key": _has_env_gemini_key(),
                 "has_wecom_webhook": has_wh,
                 "git_commit": _git_short_commit(),
@@ -453,8 +468,7 @@ class DeskHandler(SimpleHTTPRequestHandler):
 
         if path in ("/", "/index.html"):
             self._no_store = True
-            if (reports_dir / "my_dashboard.html").exists():
-                self._serve_report_file("my_dashboard.html")
+            if self._serve_personal_dashboard():
                 return
             if write_ok:
                 self._send_html(personal.render_setup_html(has_env_key=_has_env_gemini_key()))
@@ -467,8 +481,7 @@ class DeskHandler(SimpleHTTPRequestHandler):
 
         if path in ("/my", "/my/", "/my.html"):
             self._no_store = True
-            if (reports_dir / "my_dashboard.html").exists():
-                self._serve_report_file("my_dashboard.html")
+            if self._serve_personal_dashboard():
                 return
             if write_ok:
                 self._send_html(personal.render_setup_html(has_env_key=_has_env_gemini_key()))
@@ -485,12 +498,13 @@ class DeskHandler(SimpleHTTPRequestHandler):
 
         if path == "/my_dashboard.html":
             self._no_store = True
-            if not (reports_dir / "my_dashboard.html").exists():
-                if write_ok:
-                    self._send_html(personal.render_setup_html(has_env_key=_has_env_gemini_key()))
-                else:
-                    self._send_html("<h3>尚未生成个人持仓盯盘看板：请先运行 uv run python -m desk.personal。</h3>")
+            if self._serve_personal_dashboard():
                 return
+            if write_ok:
+                self._send_html(personal.render_setup_html(has_env_key=_has_env_gemini_key()))
+            else:
+                self._send_html("<h3>尚未生成个人持仓盯盘看板：请先运行 uv run python -m desk.personal。</h3>")
+            return
 
         if path == "/dashboard.html" and not (reports_dir / "dashboard.html").exists():
             self._send_html("<h3>还没有报告：等 desk-night 跑完一次。</h3>")

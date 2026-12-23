@@ -1,0 +1,121 @@
+name: Auto Deploy to Google Cloud Run
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "AGENTS.md"
+      - ".agents/**"
+      - "docs/**"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-cloudrun-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Run unit tests
+        run: uv run --frozen pytest -q
+
+      - name: Check CD configuration
+        id: cfg
+        env:
+          GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER || secrets.GCP_WIF_PROVIDER }}
+          GCP_DEPLOY_SA: ${{ vars.GCP_DEPLOY_SA || secrets.GCP_DEPLOY_SA }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID || secrets.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.GCP_REGION || secrets.GCP_REGION || 'asia-east1' }}
+        run: |
+          if [[ -z "${GCP_WIF_PROVIDER}" || -z "${GCP_DEPLOY_SA}" ]]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "GitHub Actions 自动部署尚未配置（缺少 GCP_WIF_PROVIDER 或 GCP_DEPLOY_SA）。"
+            echo "请在 Cloud Shell 运行一次 bash deploy/setup_cd.sh YOUR_PROJECT_ID 完成免密钥 OIDC 绑定。"
+            exit 0
+          fi
+
+          PROJECT_ID="${GCP_PROJECT_ID}"
+          if [[ -z "${PROJECT_ID}" ]]; then
+            sa_host="${GCP_DEPLOY_SA#*@}"
+            PROJECT_ID="${sa_host%.iam.gserviceaccount.com}"
+          fi
+          if ! [[ "${PROJECT_ID}" =~ ^[a-z][a-z0-9-]{4,29}$ ]]; then
+            echo "错误：无法从 GCP_PROJECT_ID / GCP_DEPLOY_SA 解析合法的 GCP Project ID。" >&2
+            exit 1
+          fi
+
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          {
+            echo "configured=true"
+            echo "project_id=${PROJECT_ID}"
+            echo "region=${GCP_REGION}"
+            echo "short_sha=${SHORT_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to Google Cloud (WIF OIDC)
+        if: steps.cfg.outputs.configured == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER || secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA || secrets.GCP_DEPLOY_SA }}
+
+      - name: Setup gcloud CLI
+        if: steps.cfg.outputs.configured == 'true'
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and push image to Artifact Registry
+        if: steps.cfg.outputs.configured == 'true'
+        env:
+          PROJECT_ID: ${{ steps.cfg.outputs.project_id }}
+          REGION: ${{ steps.cfg.outputs.region }}
+          SHORT_SHA: ${{ steps.cfg.outputs.short_sha }}
+        run: |
+          gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+          IMAGE_BASE="${REGION}-docker.pkg.dev/${PROJECT_ID}/desk/desk"
+          docker pull "${IMAGE_BASE}:latest" || true
+          docker build --cache-from "${IMAGE_BASE}:latest" -t "${IMAGE_BASE}:${SHORT_SHA}" -t "${IMAGE_BASE}:latest" .
+          docker push "${IMAGE_BASE}:${SHORT_SHA}"
+          docker push "${IMAGE_BASE}:latest"
+
+      - name: Roll out to Cloud Run service & jobs
+        if: steps.cfg.outputs.configured == 'true'
+        env:
+          PROJECT_ID: ${{ steps.cfg.outputs.project_id }}
+          REGION: ${{ steps.cfg.outputs.region }}
+          SHORT_SHA: ${{ steps.cfg.outputs.short_sha }}
+        run: |
+          gcloud config set project "${PROJECT_ID}"
+          IMAGE_SHA="${REGION}-docker.pkg.dev/${PROJECT_ID}/desk/desk:${SHORT_SHA}"
+
+          if gcloud run services describe desk-dashboard --region "${REGION}" >/dev/null 2>&1; then
+            gcloud run services update desk-dashboard --region "${REGION}" \
+              --image "${IMAGE_SHA}" --update-env-vars "DESK_GIT_COMMIT=${SHORT_SHA}"
+            DASH_URL="$(gcloud run services describe desk-dashboard --region "${REGION}" --format 'value(status.url)')"
+            echo "已滚动更新看板服务：${DASH_URL}（版本 ${SHORT_SHA}）"
+          else
+            echo "错误：未在 ${REGION} 找到 desk-dashboard 服务，请先执行一次 deploy/deploy.sh。" >&2
+            exit 1
+          fi
+
+          for job in desk-personal-premarket desk-personal-close desk-personal-monitor desk-night desk-premarket desk-watch; do
+            if gcloud run jobs describe "${job}" --region "${REGION}" >/dev/null 2>&1; then
+              gcloud run jobs update "${job}" --region "${REGION}" \
+                --image "${IMAGE_SHA}" --update-env-vars "DESK_GIT_COMMIT=${SHORT_SHA}"
+              echo "已更新定时任务镜像：${job}"
+            fi
+          done

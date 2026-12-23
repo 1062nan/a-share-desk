@@ -164,6 +164,7 @@ EXPECTED_ACCOUNT=li bash deploy/deploy.sh YOUR_PROJECT_ID
    - **全市场纸面模式（`MODE=paper` 或 `both`）**：
      - `desk-night`（**18:30**）/ `desk-premarket`（**08:45**）/ `desk-watch`（**每 30 分钟**）
    - **`desk-dashboard` 服务**：Cloud Run 24/7 看板。若设置 `ACCESS_PASSWORD`，密码存入 Secret Manager 并直接开放固定永久 `https://desk-dashboard-xxxx.a.run.app` 链接（30 天 `HttpOnly` Cookie + 登录防爆破限流，支持完整截图/编辑/推送）；未设密码时默认 IAM 鉴权私有访问（通过 `gcloud run services proxy desk-dashboard --region asia-east2 --port 8080` 预览），若设 `PUBLIC_DASHBOARD=1` 会强制关闭网页写入。
+   - **自动部署（免手动重跑 Cloud Shell）**：首次部署完成后，在 Cloud Shell 执行一次 `EXPECTED_ACCOUNT=li REGION=asia-east1 bash deploy/setup_cd.sh YOUR_PROJECT_ID` 并填入 GitHub Actions 变量 `GCP_WIF_PROVIDER` / `GCP_DEPLOY_SA`，此后每次推送到 `main` 分支都会由 `.github/workflows/deploy-cloudrun.yml` 自动跑单测、构建镜像并滚动更新 `desk-dashboard` 及已有定时任务（保留全部密钥、密码与 GCS 持仓）。
 
 ---
 

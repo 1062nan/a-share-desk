@@ -1179,6 +1179,7 @@ _WORKBENCH_HTML = r"""
     </div>
     <div class="wb-row">
       <label>企微 Webhook：<input type="password" id="wb-wecom-url" class="wb-input" style="width:300px;" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." autocomplete="off"></label>
+      <span id="wb-wecom-badge" class="tag small muted"></span>
       <label class="small muted"><input type="checkbox" id="wb-wecom-auto"> 每次保存/刷新后自动推送操作指导到企微</label>
     </div>
     <div class="wb-row">
@@ -1187,6 +1188,7 @@ _WORKBENCH_HTML = r"""
       <label class="small muted"><input type="checkbox" id="wb-mon-alert-only" checked> 仅触发提醒/新消息时推送（免打扰）</label>
       <label class="small muted"><input type="checkbox" id="wb-mon-hours-only" checked> 仅A股交易时段(09:25-15:05)</label>
     </div>
+    <div class="small muted">💡 云端定时任务：交易日 08:50 盘前 / 15:35 收盘自动推「操作指导清单」；开盘时段 09:25–15:05 每 15 分钟自动巡检行情与公告/新闻，触发止损/急跌/卖窗或新消息时自动推企微。</div>
 
     <div class="tbl-wrap">
       <table>
@@ -1351,6 +1353,18 @@ _WORKBENCH_JS = r"""
     document.querySelectorAll('.wb-pane').forEach(el => el.classList.toggle('active', el.id === 'wb-pane-' + tab));
   };
 
+  function updateWecomBadge(hasHook) {
+    const b = document.getElementById('wb-wecom-badge');
+    if (!b) return;
+    if (hasHook) {
+      b.textContent = '✅ 已配置企微';
+      b.style.color = '#8de8b5';
+    } else {
+      b.textContent = '⚠️ 未配置企微';
+      b.style.color = '#f7b955';
+    }
+  }
+
   function populateFromConfig(cfg) {
     if (!cfg) return;
     wbHoldings = (cfg.holdings || []).map(h => ({ ...h, warnings: [] }));
@@ -1376,6 +1390,7 @@ _WORKBENCH_JS = r"""
     if (wUrl) wUrl.value = nCfg.wecom_webhook || '';
     const wAuto = document.getElementById('wb-wecom-auto');
     if (wAuto) wAuto.checked = Boolean(nCfg.auto_push);
+    updateWecomBadge(Boolean(nCfg.wecom_webhook || wbState.has_wecom_webhook));
     const mCfg = cfg.monitor || wbState.monitor_config || {};
     const mEn = document.getElementById('wb-mon-enabled');
     if (mEn) mEn.checked = Boolean(mCfg.enabled);
@@ -1578,7 +1593,7 @@ _WORKBENCH_JS = r"""
 
   window.wbPushWecom = async function(btnEl) {
     const oldTxt = btnEl ? btnEl.textContent : '';
-    if (btnEl) { btnEl.disabled = true; btnEl.textContent = '⏳ 推送企微中...'; }
+    if (btnEl) { btnEl.disabled = true; btnEl.textContent = '⏳ 推送操作清单中...'; }
     try {
       const r = await fetch('/api/personal/notify', {
         method: 'POST',
@@ -1588,14 +1603,14 @@ _WORKBENCH_JS = r"""
       const res = await r.json();
       if (!r.ok || !res.ok) throw new Error(res.error || '推送失败');
       if (btnEl) {
-        btnEl.textContent = `✅ 已推企微 (${res.chunks || 1}段)`;
+        btnEl.textContent = `✅ 已推清单 (${res.chunks || 1}段)`;
         setTimeout(() => { btnEl.textContent = oldTxt; btnEl.disabled = false; }, 2200);
       }
     } catch (e) {
       const msg = e.message || String(e);
       if (msg.includes('未配置企微 Webhook')) {
         wbOpenModal('editor');
-        showAlert('请先在下方填写「企微 Webhook」地址（可顺带勾选自动推送）后点保存，或保存后再点「推送企微」。', 'warn');
+        showAlert('请先在下方填写「企微 Webhook」地址（可顺带勾选自动推送）后点保存，再点「推操作清单到企微」。', 'warn');
       } else {
         alert('企微推送失败：' + msg);
       }
@@ -1605,7 +1620,7 @@ _WORKBENCH_JS = r"""
 
   window.wbRunMonitor = async function(btnEl) {
     const oldTxt = btnEl ? btnEl.textContent : '';
-    if (btnEl) { btnEl.disabled = true; btnEl.textContent = '⏳ 抓行情+新闻中...'; }
+    if (btnEl) { btnEl.disabled = true; btnEl.textContent = '⏳ 查异动+抓新闻中...'; }
     try {
       const r = await fetch('/api/personal/monitor', {
         method: 'POST',
@@ -1620,7 +1635,7 @@ _WORKBENCH_JS = r"""
         wbOpenModal('editor');
         showAlert('请先填写「企微 Webhook」地址并保存，即可把实时行情与新闻提醒推到企微群。', 'warn');
       } else if (btnEl) {
-        btnEl.textContent = `✅ 已推监控(${aCnt}提醒·${nCnt}新闻)`;
+        btnEl.textContent = `✅ 已推异动(${aCnt}提醒·${nCnt}新闻)`;
         setTimeout(() => { btnEl.textContent = oldTxt; btnEl.disabled = false; }, 2600);
         return;
       }
@@ -1713,6 +1728,7 @@ _WORKBENCH_JS = r"""
         const lo = document.getElementById('wb-logout-link');
         if (lo) lo.style.display = 'inline-flex';
       }
+      updateWecomBadge(Boolean(wbState.has_wecom_webhook));
       if (wbState.has_env_gemini_key) {
         const b = document.getElementById('wb-env-key-badge');
         if (b) b.style.display = 'inline-block';
@@ -1918,7 +1934,7 @@ ul {{ margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:12px; }}
 <body>
 <div class="wrap">
   <header>
-    <div><h1>{_esc(rep.get('title'))}</h1><div class="small muted">纯本地私有盯盘（.gitignore 隔离，不上传 GitHub） · <a href="/paper">查看通用纸面研究台</a></div></div>
+    <div><h1>{_esc(rep.get('title'))}</h1><div class="small muted">纯本地私有盯盘（.gitignore 隔离，不上传 GitHub） · <a href="/paper" title="全市场量化回测与模拟盘（仅在 MODE=both/paper 部署时启用）">查看通用纸面研究台</a></div></div>
     <div class="head-right">
       <div class="wb-row">
         <button type="button" class="wb-btn" onclick="wbCopyPlan(this)">📋 复制操作清单</button>
@@ -1926,8 +1942,8 @@ ul {{ margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:12px; }}
           <button type="button" class="wb-btn primary" onclick="wbOpenModal('screenshot')">📸 上传截图更新持仓</button>
           <button type="button" class="wb-btn" onclick="wbOpenModal('editor')">✏️ 编辑持仓 / 自选</button>
           <button type="button" class="wb-btn" onclick="wbRefreshNow(this)">🔄 刷新行情与清单</button>
-          <button type="button" class="wb-btn" onclick="wbPushWecom(this)">📨 推送企微</button>
-          <button type="button" class="wb-btn" onclick="wbRunMonitor(this)">📡 实时监控推企微</button>
+          <button type="button" class="wb-btn" title="立即将当前《操作指导清单》（P1/P2减仓、防守线、自选）推到企微，不含新闻；云端交易日08:50/15:35自动推" onclick="wbPushWecom(this)">📨 推操作清单到企微</button>
+          <button type="button" class="wb-btn" title="立即现场抓实时行情+公告/新闻并强推预警卡片到企微；云端开盘时段(09:25-15:05)每15分钟自动巡检，有异动或新消息才推" onclick="wbRunMonitor(this)">📡 查盘中异动+新闻推企微</button>
           <a id="wb-logout-link" class="wb-btn" href="/logout" style="display:none;">🔒 退出</a>
         </div>
       </div>
