@@ -85,8 +85,22 @@ def _split_chunks(lines: list[str], title_prefix: str, max_bytes: int = WECOM_MA
     return out
 
 
+def _infer_exec_type(a: dict[str, Any]) -> str:
+    et = str(a.get("exec_type") or "").strip()
+    if et:
+        return et
+    side = a.get("side")
+    if side == "sell":
+        return "sell_now" if int(a.get("priority", 2)) == 1 else "sell_conditional"
+    if side == "buy":
+        return "buy_conditional"
+    if side == "hold":
+        return "hold"
+    return "watch"
+
+
 def format_wecom_markdown(rep: dict[str, Any], max_bytes: int = WECOM_MAX_BYTES) -> list[str]:
-    """将个人风控报告格式化为企业微信手机端易读的 Markdown 卡片列表（自动按 ≤3900 UTF-8 字节分片）。"""
+    """将个人风控报告格式化为企业微信手机端一目了然的操作指令卡片（自动按 ≤3900 UTF-8 字节分片）。"""
     acc = rep.get("account") or {}
     plan = rep.get("next_day_plan") or {}
     after = plan.get("after_priority_1_2") or {}
@@ -95,10 +109,51 @@ def format_wecom_markdown(rep: dict[str, Any], max_bytes: int = WECOM_MAX_BYTES)
     actions = plan.get("actions") or []
     for_date = str(plan.get("for_date") or rep.get("next_trade_date") or "次日")
 
-    title_line = f"## 📋 A股操作指导（{for_date}）"
+    sell_now = [a for a in actions if _infer_exec_type(a) == "sell_now"]
+    sell_cond = [a for a in actions if _infer_exec_type(a) == "sell_conditional"]
+    buys = [a for a in actions if _infer_exec_type(a) == "buy_conditional"]
+    holds = [a for a in actions if _infer_exec_type(a) == "hold"]
+    watches = [a for a in actions if _infer_exec_type(a) == "watch"]
+
+    headline = str(plan.get("headline") or "").strip()
+    if not headline:
+        hl_parts: list[str] = []
+        if sell_now:
+            sn_names = "、".join(f"{a['name']} {a['suggested_qty']:,}股" for a in sell_now)
+            hl_parts.append(f"🔴 立即卖出 {len(sell_now)} 只（{sn_names}）")
+        else:
+            hl_parts.append("✅ 无需立即卖出")
+        if sell_cond:
+            sc_names = "、".join(f"{a['name']} {a['suggested_qty']:,}股" for a in sell_cond)
+            hl_parts.append(f"🟠 设条件卖单 {len(sell_cond)} 只（{sc_names}）")
+        if buys:
+            hl_parts.append(f"🟢 条件买入 {len(buys)} 只")
+        else:
+            hl_parts.append("今日不买新股")
+        if holds:
+            hl_parts.append(f"其余 {len(holds)} 只持仓暂不动")
+        headline = " ｜ ".join(hl_parts)
+
+    def _px_meta(a: dict[str, Any]) -> str:
+        h = holdings_by_code.get(a["code"]) or {}
+        px_parts: list[str] = []
+        if h.get("last") is not None:
+            seg = f"现价 `{float(h['last']):.2f}`"
+            sub: list[str] = []
+            if h.get("day_chg_pct") is not None:
+                sub.append(f"今日 {float(h['day_chg_pct']):+.2%}")
+            if h.get("pnl_pct") is not None:
+                sub.append(f"浮盈 {float(h['pnl_pct']):+.1%}")
+            if sub:
+                seg += f"（{'｜'.join(sub)}）"
+            px_parts.append(seg)
+        px_parts.append(f"{a['board_label']}·{a['sector']}")
+        return "｜".join(px_parts)
+
+    title_line = f"## 📋 A股操作指令（{for_date}）"
     lines: list[str] = [
         title_line,
-        f"> 🕒 `{rep.get('generated_at', '—')}` ｜ 模式 `{rep.get('mode', '—')}`",
+        f"> ⚡ **今日结论**：{headline}",
         f"> 💰 权益 **¥{acc.get('equity', 0):,.2f}** · 仓位 **{acc.get('position_ratio', 0):.1%}** · 现金 **¥{acc.get('cash', 0):,.2f}**",
     ]
 
@@ -111,10 +166,6 @@ def format_wecom_markdown(rep: dict[str, Any], max_bytes: int = WECOM_MAX_BYTES)
             f"> <font color=\"info\">🛡 15%硬地板 ¥{acc.get('equity_floor', 0):,.2f}（缓冲 ¥{acc.get('remaining_dd_budget', 0):,.0f}）</font>"
         )
 
-    lines.append(
-        f"> ⚡ 2×ATR同步风险 **¥{acc.get('total_2atr_stop_risk', 0):,.0f} ({acc.get('total_2atr_stop_risk_pct', 0):.2%})**"
-    )
-
     idx_parts = []
     for k, short in (("csi300", "沪深300"), ("chinext", "创业板"), ("star50", "科创50")):
         it = indices.get(k) or {}
@@ -125,72 +176,95 @@ def format_wecom_markdown(rep: dict[str, Any], max_bytes: int = WECOM_MAX_BYTES)
     if idx_parts:
         lines.append(f"> 📊 {' ｜ '.join(idx_parts)}")
 
-    sells = [a for a in actions if a.get("side") == "sell"]
-    holds = [a for a in actions if a.get("side") == "hold"]
-    watches = [a for a in actions if a.get("side") in ("watch", "buy")]
-
-    lines.append("")
-    if sells:
-        lines.append(
-            f"### 🚨 <font color=\"warning\">优先退出 / 减仓（{len(sells)} 笔｜预计回笼 ¥{after.get('cash_freed', 0):,.0f}）</font>"
-        )
-        for a in sells:
-            h = holdings_by_code.get(a["code"]) or {}
-            badge = "🔴 【P1 立即退出】" if int(a.get("priority", 2)) == 1 else "🟠 【P2 优先退出】"
-            lines.append("")
-            lines.append(
-                f"{badge} **{a['name']}（{a['code']}）** — <font color=\"warning\">**{a['action']} {a['suggested_qty']:,} 股**</font>"
-            )
-            px_parts: list[str] = []
-            if h.get("last") is not None:
-                seg = f"现价 `{float(h['last']):.2f}`"
-                sub: list[str] = []
-                if h.get("day_chg_pct") is not None:
-                    sub.append(f"今日 {float(h['day_chg_pct']):+.2%}")
-                if h.get("pnl_pct") is not None:
-                    sub.append(f"浮盈 {float(h['pnl_pct']):+.1%}")
-                if sub:
-                    seg += f"（{'｜'.join(sub)}）"
-                px_parts.append(seg)
-            px_parts.append(f"{a['board_label']}·{a['sector']}")
-            lines.append(f"> {'｜'.join(px_parts)}")
-            lines.append(f"> 🎯 挂单：{a['trigger_zone']}")
-            lines.append(f"> 🛑 硬止损：<font color=\"warning\">`{a['stop_line']}`</font> ｜ {a['lot_note']}")
+    if sell_now:
         lines.append("")
         lines.append(
-            f"<font color=\"info\">✅ 执行后预期：{acc.get('holdings_count')}→**{after.get('holdings_count')}只** · 现金 **¥{after.get('cash', 0):,.0f}** · 仓位 **{after.get('position_ratio', 0):.1%}** · 风险 **{after.get('total_2atr_stop_risk_pct', 0):.2%}**</font>"
+            f"### 🔴 <font color=\"warning\">立即卖出（现在/开盘直接下单，{len(sell_now)} 笔）</font>"
         )
+        for a in sell_now:
+            h = holdings_by_code.get(a["code"]) or {}
+            held_qty = int(h.get("qty") or 0)
+            sell_qty = int(a.get("suggested_qty") or 0)
+            kind_lbl = "全清" if (held_qty > 0 and sell_qty >= held_qty) else "减仓"
+            do_now = str(a.get("do_now") or a.get("trigger_zone") or "")
+            lines.append("")
+            lines.append(
+                f"🔴 **{a['name']}（{a['code']}）** — <font color=\"warning\">**立即卖出 {sell_qty:,} 股{kind_lbl}**</font>"
+            )
+            lines.append(f"> {_px_meta(a)}")
+            lines.append(f"> 👉 **怎么做**：<font color=\"warning\">{do_now}</font>")
+            lines.append(f"> 📌 原因：{a.get('reason', '')}（{a.get('lot_note', '')}）")
+
+    if sell_cond:
+        lines.append("")
+        lines.append(
+            f"### 🟠 <font color=\"warning\">暂不市价卖 · 设条件卖单（现价先不动，{len(sell_cond)} 笔）</font>"
+        )
+        for a in sell_cond:
+            sell_qty = int(a.get("suggested_qty") or 0)
+            upper_t = str(a.get("upper_trigger") or "").strip()
+            lower_s = str(a.get("lower_stop") or "").strip()
+            lines.append("")
+            lines.append(
+                f"🟠 **{a['name']}（{a['code']}）** — <font color=\"warning\">**条件卖出 {sell_qty:,} 股**</font>"
+            )
+            lines.append(f"> {_px_meta(a)}")
+            if upper_t or lower_s:
+                lines.append("> 👉 **现价先不市价卖**，券商 APP 设两头条件单：")
+                if upper_t:
+                    lines.append(f"> ↗️ **逢高卖**：{upper_t}")
+                if lower_s:
+                    lines.append(f"> ↘️ **破位止损**：<font color=\"warning\">{lower_s}</font>")
+            else:
+                lines.append(f"> 👉 **怎么做**：{a.get('do_now') or a.get('trigger_zone') or ''}")
+            lines.append(f"> 📌 原因：{a.get('reason', '')}")
+
+    if buys:
+        lines.append("")
+        lines.append(f"### 🟢 <font color=\"info\">条件买入（{len(buys)} 只）</font>")
+        for a in buys:
+            lines.append(
+                f"- <font color=\"info\">**{a['name']}（{a['code']}）**</font>：{a.get('do_now') or a.get('trigger_zone') or ''}"
+            )
+
+    lines.append("")
+    if not sell_now and not sell_cond:
+        lines.append("<font color=\"info\">**✅ 今日无需卖出，现有持仓按防线持有**</font>")
     else:
-        lines.append("<font color=\"info\">**✅ 当前无强制减仓动作，按防守线持有观察**</font>")
+        lines.append(
+            f"<font color=\"info\">✅ 卖出执行后预期：{acc.get('holdings_count')}→**{after.get('holdings_count')}只** · 预计回笼 **¥{after.get('cash_freed', 0):,.0f}** · 现金 **¥{after.get('cash', 0):,.0f}** · 仓位 **{after.get('position_ratio', 0):.1%}** · 风险 **{after.get('total_2atr_stop_risk_pct', 0):.2%}**</font>"
+        )
 
     if holds:
         lines.append("")
-        lines.append(f"**🛡 持有防守（{len(holds)} 只）**")
+        lines.append(f"**⚪ 暂不动 · 继续持有（{len(holds)} 只，今日无需下单）**")
         for a in holds:
             h = holdings_by_code.get(a["code"]) or {}
             px_s = f"`{h['last']:.2f}` " if h.get("last") is not None else ""
             qty_s = f"{h['qty']:,}股" if h.get("qty") else ""
-            clr = "warning" if "谨慎" in str(a.get("action", "")) else "info"
+            act = str(a.get("action") or "")
+            tag_s = "（冲高可减）" if "继续持有" in act else ("（守MA20）" if "MA20" in act else "（盯紧止损）")
             lines.append(
-                f"- **{a['code']} {a['name']}** {px_s}{qty_s}｜<font color=\"{clr}\">{a['action']}</font>｜防线 `{a['stop_line']}`"
+                f"- **{a['code']} {a['name']}** {px_s}{qty_s}｜不破 `{a['stop_line']}` 继续拿着{tag_s}"
             )
 
     if watches:
         lines.append("")
-        lines.append(f"**👀 重点自选（{len(watches)} 只）**")
-        for a in watches:
-            if a.get("side") == "buy":
+        lines.append(f"**⏸ 重点自选 · 今日不买（{len(watches)} 只）**")
+        if all("上限" in str(a.get("action") or "") for a in watches):
+            watch_names = "、".join(f"{a['name']}({a['code']})" for a in watches)
+            lines.append(
+                f"<font color=\"comment\">原因：持仓超目标上限（先按上方清单缩仓后再买）：{watch_names}</font>"
+            )
+        else:
+            for a in watches:
                 lines.append(
-                    f"- <font color=\"info\">**买入候选 {a['code']} {a['name']}**</font>：≤ `{a['suggested_qty']:,}` 股｜{a['trigger_zone']}｜止损 `{a['stop_line']}`"
-                )
-            else:
-                lines.append(
-                    f"- <font color=\"comment\">{a['code']} {a['name']}：{a['action']}｜{a['trigger_zone']}</font>"
+                    f"- <font color=\"comment\">{a['code']} {a['name']}：{a.get('do_now') or a.get('action') or ''}</font>"
                 )
 
     lines.append("")
     lines.append(
-        f"<font color=\"comment\">📌 仅研究与人工确认参考（不自动下单）；权益逼近 ¥{acc.get('equity_floor', 0):,.2f} 触发15%硬地板停开新仓。</font>"
+        f"<font color=\"comment\">🕒 `{rep.get('generated_at', '—')}` ｜ 仅研究参考（不自动下单）；权益逼近 ¥{acc.get('equity_floor', 0):,.2f} 停开新仓。</font>"
     )
     return _split_chunks(lines, title_line, max_bytes=max_bytes)
 

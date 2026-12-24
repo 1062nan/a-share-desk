@@ -241,13 +241,25 @@ class DeskHandler(SimpleHTTPRequestHandler):
             self._no_store = True
         super().do_GET()
 
+    def _upgrade_report_plan(self, rep: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(rep, dict) and "account" in rep and "holdings" in rep and not (rep.get("next_day_plan") or {}).get("headline"):
+            upgraded = dict(rep)
+            for_date = str(upgraded.get("next_trade_date") or (upgraded.get("next_day_plan") or {}).get("for_date") or "")
+            upgraded["next_day_plan"] = personal.build_next_day_plan(
+                upgraded,
+                personal.parse_limits(upgraded.get("limits")),
+                for_date,
+            )
+            return upgraded
+        return rep
+
     def _serve_personal_dashboard(self) -> bool:
         rep_json = self.server.reports_dir / "my_desk.json"
         if rep_json.exists():
             try:
                 rep = json.loads(rep_json.read_text(encoding="utf-8"))
                 if isinstance(rep, dict) and "account" in rep and "next_day_plan" in rep:
-                    self._send_html(personal.render_html(rep))
+                    self._send_html(personal.render_html(self._upgrade_report_plan(rep)))
                     return True
             except Exception:  # noqa: BLE001
                 pass
@@ -648,7 +660,7 @@ class DeskHandler(SimpleHTTPRequestHandler):
                 wh = str(body.get("wecom_webhook") or ((cfg or {}).get("notify") or {}).get("wecom_webhook") or "").strip()
                 rep_json = self.server.reports_dir / "my_desk.json"
                 if rep_json.exists():
-                    rep = json.loads(rep_json.read_text(encoding="utf-8"))
+                    rep = self._upgrade_report_plan(json.loads(rep_json.read_text(encoding="utf-8")))
                 elif cfg:
                     rep = personal.analyze_personal(cfg, data_dir=self.server.data_dir, live=self.server.live)
                 else:

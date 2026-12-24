@@ -636,10 +636,11 @@ def test_personal_next_day_plan_actions_and_after_preview(tmp_path):
     rep = personal.analyze_personal(cfg, data_dir=tmp_path, live=False)
     plan = rep["next_day_plan"]
     assert plan["for_date"] == "2026-04-23"
+    assert plan.get("headline")
     by_code = {a["code"]: a for a in plan["actions"]}
-    assert by_code["688001"]["priority"] == 1 and by_code["688001"]["action"] == "清仓碎仓" and by_code["688001"]["suggested_qty"] == 100
-    assert any(a["priority"] == 2 and a["action"] == "减冗余退出" and a["suggested_qty"] > 0 for a in plan["actions"])
-    assert by_code["300001"]["priority"] == 4 and by_code["300001"]["action"] == "观望·暂不新开"
+    assert by_code["688001"]["priority"] == 1 and by_code["688001"]["exec_type"] == "sell_now" and by_code["688001"]["suggested_qty"] == 100
+    assert any(a["exec_type"] in ("sell_now", "sell_conditional") and a["code"] in ("600001", "600002") and a["suggested_qty"] > 0 for a in plan["actions"])
+    assert by_code["300001"]["priority"] == 4 and by_code["300001"]["exec_type"] == "watch" and "暂不买" in by_code["300001"]["exec_label"]
 
     after = plan["after_priority_1_2"]
     assert after["cash"] > rep["account"]["cash"]
@@ -647,9 +648,9 @@ def test_personal_next_day_plan_actions_and_after_preview(tmp_path):
     assert after["holdings_count"] < rep["account"]["holdings_count"]
 
     md = personal.render_action_plan_md(rep)
-    assert "次日操作指导清单" in md and "2026-04-23" in md
+    assert "次日操作指导清单" in md and "2026-04-23" in md and "今日一句话结论" in md
     html_out = personal.render_html(rep)
-    assert "次日操作指导清单" in html_out and "执行 P1+P2 后预演" in html_out
+    assert "次日操作指导清单" in html_out and "执行 P1+P2 后预演" in html_out and "今日一句话结论" in html_out
 
 
 def _seed_generic_data(data_dir: Path, codes: tuple[str, ...] = ("000001", "300750", "688981", "600519")):
@@ -1227,10 +1228,11 @@ def test_wecom_notify_format_validation_and_split(tmp_path, monkeypatch):
     chunks = format_wecom_markdown(rep, max_bytes=3900)
     assert len(chunks) >= 2
     full_md = "\n".join(chunks)
-    assert "### 🚨" in chunks[0]
-    assert ("🔴 【P1 立即退出】" in chunks[0] or "🟠 【P2 优先退出】" in chunks[0])
-    assert "🎯 挂单：" in chunks[0] and "🛑 硬止损：" in chunks[0]
-    assert "**🛡 持有防守" in full_md and "- **" in full_md
+    assert "今日结论" in chunks[0]
+    assert ("### 🔴" in chunks[0] or "### 🟠" in chunks[0])
+    assert ("立即卖出" in chunks[0] or "暂不市价卖 · 设条件卖单" in chunks[0])
+    assert ("👉 **怎么做**" in chunks[0] or "↗️ **逢高卖**" in chunks[0])
+    assert "**⚪ 暂不动 · 继续持有" in full_md and "- **" in full_md
     for ch in chunks:
         assert len(ch.encode("utf-8")) <= 3900
         assert "|---" not in ch
@@ -1688,6 +1690,146 @@ def test_serve_renders_fresh_html_from_my_desk_json(tmp_path):
         srv.shutdown()
         srv.server_close()
         th.join(timeout=2)
+
+
+def test_plan_distinguishes_broken_low20_vs_conditional_sell():
+    from desk import notify, personal
+
+    # Stock A: 科创板 293 股，现价 168.00 已跌破 20 日低 169.54 -> 必须立即全卖，不得再写“跌破169.54止损”
+    # Stock B: 主板 1200 股，现价 47.03 位于 20 日低 44.92 与 MA20 49.67 之间 -> 先不市价卖，设两头条件卖单
+    # Stock C: 较强腿，与 Stock B 同板块高度相关，使 Stock B 成为待退出弱腿
+    rep = {
+        "generated_at": "2026-12-23T15:35:00+08:00",
+        "next_trade_date": "2026-12-24",
+        "mode": "personal",
+        "account": {
+            "equity": 400000.0,
+            "cash": 50000.0,
+            "market_value": 350000.0,
+            "equity_floor": 340000.0,
+            "remaining_dd_budget": 60000.0,
+            "floor_breached": False,
+            "position_ratio": 0.875,
+            "holdings_count": 3,
+            "total_2atr_stop_risk": 30000.0,
+            "total_2atr_stop_risk_pct": 0.075,
+        },
+        "indices": {},
+        "holdings": [
+            {
+                "code": "688002",
+                "name": "测试科创甲",
+                "board": "star",
+                "board_label": "科创板",
+                "sector": "半导体",
+                "qty": 293,
+                "cost": 327.0,
+                "last": 168.0,
+                "day_chg_pct": -0.0164,
+                "pnl_pct": -0.486,
+                "mv": 49224.0,
+                "weight_pct": 0.123,
+                "ma20": 203.23,
+                "ma60": 230.0,
+                "vs_ma20_pct": -0.173,
+                "low20": 169.54,
+                "high20": 215.0,
+                "stop_2atr": 131.40,
+                "target_1_5r": 222.90,
+                "risk_to_2atr": 10723.8,
+                "vol60": 0.55,
+                "ret_20d": -0.18,
+                "trend_state": "弱势承压",
+                "odd_lot_note": "",
+            },
+            {
+                "code": "600008",
+                "name": "测试主板乙",
+                "board": "main",
+                "board_label": "主板",
+                "sector": "航天",
+                "qty": 1200,
+                "cost": 108.0,
+                "last": 47.03,
+                "day_chg_pct": -0.0323,
+                "pnl_pct": -0.565,
+                "mv": 56436.0,
+                "weight_pct": 0.141,
+                "ma20": 49.67,
+                "ma60": 53.02,
+                "vs_ma20_pct": -0.053,
+                "low20": 44.92,
+                "high20": 54.0,
+                "stop_2atr": 41.48,
+                "target_1_5r": 55.36,
+                "risk_to_2atr": 6660.0,
+                "vol60": 0.50,
+                "ret_20d": -0.08,
+                "trend_state": "弱势承压",
+                "odd_lot_note": "",
+            },
+            {
+                "code": "600009",
+                "name": "测试主板丙",
+                "board": "main",
+                "board_label": "主板",
+                "sector": "航天",
+                "qty": 2600,
+                "cost": 35.0,
+                "last": 36.0,
+                "day_chg_pct": 0.01,
+                "pnl_pct": 0.028,
+                "mv": 93600.0,
+                "weight_pct": 0.234,
+                "ma20": 35.0,
+                "ma60": 34.0,
+                "vs_ma20_pct": 0.028,
+                "low20": 32.0,
+                "high20": 38.0,
+                "stop_2atr": 31.5,
+                "target_1_5r": 42.75,
+                "risk_to_2atr": 11700.0,
+                "vol60": 0.35,
+                "ret_20d": 0.06,
+                "trend_state": "趋势走强",
+                "odd_lot_note": "",
+            },
+        ],
+        "watchlist": [],
+        "redundant_pairs": [
+            {"code_a": "600008", "code_b": "600009", "corr": 0.85, "both_held": True, "overlap_days": 60},
+        ],
+    }
+
+    lim = personal.parse_limits({"max_further_drawdown": 0.15, "target_max_positions": 1})
+    plan = personal.build_next_day_plan(rep, lim, "2026-12-24")
+    rep["next_day_plan"] = plan
+    by_code = {a["code"]: a for a in plan["actions"]}
+
+    # Stock A 已跌破 20 日低 -> 🔴 立即卖出
+    a_act = by_code["688002"]
+    assert a_act["exec_type"] == "sell_now"
+    assert a_act["priority"] == 1
+    assert a_act["suggested_qty"] == 293
+    assert "已破20日低" in a_act["do_now"]
+    assert "直接全卖" in a_act["do_now"]
+    assert a_act["lower_stop"] == ""
+
+    # Stock B 介于 20 日低与 MA20 之间 -> 🟠 设条件卖单
+    b_act = by_code["600008"]
+    assert b_act["exec_type"] == "sell_conditional"
+    assert b_act["priority"] == 2
+    assert b_act["suggested_qty"] == 600
+    assert "先不市价卖" in b_act["do_now"]
+    assert "49.67" in b_act["upper_trigger"]
+    assert "44.92" in b_act["lower_stop"]
+
+    chunks = notify.format_wecom_markdown(rep, max_bytes=3900)
+    assert "今日结论" in chunks[0]
+    full_md = "\n".join(chunks)
+    assert "立即卖出" in full_md and "测试科创甲" in full_md
+    assert "暂不市价卖 · 设条件卖单" in full_md and "测试主板乙" in full_md
+    assert "↗️ **逢高卖**" in full_md and "↘️ **破位止损**" in full_md
 
 
 

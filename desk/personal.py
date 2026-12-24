@@ -743,7 +743,7 @@ def _strength_score(row: dict[str, Any]) -> float:
 
 
 def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: str) -> dict[str, Any]:
-    """纯代码确定性生成下一交易日操作指导建议、执行后效果预演与盘中应急预案。"""
+    """纯代码确定性生成下一交易日操作指导建议（明确区分立即卖出/设条件卖单/条件买入/暂不动/暂不买）。"""
     acc = rep.get("account") or {}
     holdings = rep.get("holdings") or []
     watch = rep.get("watchlist") or []
@@ -789,9 +789,18 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
         trend = h.get("trend_state") or ""
         sector = h.get("sector") or ""
 
+        broke_low20 = low20 > 0 and last <= low20 and last < ma20
+        stop_trig = max(low20, stop_2atr) if (low20 > 0 and low20 < last) else stop_2atr
+        stop_trig_lbl = "20日低" if (low20 > 0 and low20 < last and low20 >= stop_2atr) else "2×ATR"
+        stop_line_normal = (
+            f"{stop_trig:.2f}({stop_trig_lbl}) / {stop_2atr:.2f}(2×ATR)"
+            if abs(stop_trig - stop_2atr) >= 0.01
+            else f"{stop_2atr:.2f}(2×ATR)"
+        )
+
         if odd_note or w_pct < 0.02:
             sq, lnote = valid_sell_qty(code, qty, 1.0)
-            rebound = min(high20, ma60) if ma60 > last else high20
+            do_now = f"开盘/现价 {last:.2f} 附近直接全卖 {sq:,} 股"
             actions.append({
                 "priority": 1,
                 "code": code,
@@ -799,16 +808,22 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "board_label": h["board_label"],
                 "sector": sector,
                 "side": "sell",
-                "action": "清仓碎仓",
+                "exec_type": "sell_now",
+                "exec_label": "🔴 立即卖出",
+                "action": "立即全清（碎仓）",
                 "suggested_qty": sq,
                 "lot_note": lnote,
-                "trigger_zone": f"开盘现价 {last:.2f} 附近或反抽至 {rebound:.2f} 择机全清",
-                "stop_line": f"{stop_2atr:.2f} (2×ATR) / 20日低 {low20:.2f}",
+                "do_now": do_now,
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": f"不用等！开盘/现价 {last:.2f} 附近直接全卖 {sq:,} 股",
+                "stop_line": f"已破20日低 {low20:.2f}" if broke_low20 else stop_line_normal,
                 "reason": f"占比仅 {w_pct:.2%}" + (f"且{odd_note}" if odd_note else "，净值贡献微弱"),
                 "mv": h["mv"],
             })
         elif floor_breached and trend == "弱势承压":
             sq, lnote = valid_sell_qty(code, qty, 0.5)
+            sell_verb = "全卖" if sq == qty else "卖出"
             actions.append({
                 "priority": 1,
                 "code": code,
@@ -816,38 +831,109 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "board_label": h["board_label"],
                 "sector": sector,
                 "side": "sell",
-                "action": "触及15%地板·强制减仓",
+                "exec_type": "sell_now",
+                "exec_label": "🔴 立即卖出",
+                "action": "立即全清（触15%地板）" if sq == qty else "立即减仓（触15%地板）",
                 "suggested_qty": sq,
                 "lot_note": lnote,
-                "trigger_zone": f"次日开盘 {last:.2f} 附近优先降仓至15%硬地板上方",
-                "stop_line": f"{low20:.2f} (20日低) / {stop_2atr:.2f} (2×ATR)",
+                "do_now": f"已触15%硬地板，开盘/现价 {last:.2f} 直接{sell_verb} {sq:,} 股",
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": f"不用等！开盘/现价 {last:.2f} 附近直接{sell_verb} {sq:,} 股降仓",
+                "stop_line": f"已破20日低 {low20:.2f}" if broke_low20 else stop_line_normal,
                 "reason": f"权益跌破 {limits.max_further_drawdown:.0%} 地板线且走势弱于双均线",
                 "mv": h["mv"],
             })
-        elif need_reduce and code in weak_legs:
-            partner = weak_legs[code]
+        elif broke_low20:
             sq, lnote = valid_sell_qty(code, qty, 0.5)
-            if sq == qty:
-                trig = f"反抽 {last:.2f}–{max(last, ma20):.2f}（MA20）附近优先出清 {sq:,} 股；跌破 {low20:.2f}（20日低）/{stop_2atr:.2f} 止损"
+            sell_verb = "全卖" if sq == qty else "卖出"
+            if code in weak_legs:
+                partner = weak_legs[code]
+                reason = f"已跌破20日低({low20:.2f})，且与 {partner['name']}({partner['code']}) 同板块冗余弱腿"
             else:
-                trig = f"反抽 {ma20:.2f}–{max(ma20, ma60):.2f} 分批先减 {sq:,} 股（目标清仓 {qty:,} 股）；跌破 {low20:.2f}/{stop_2atr:.2f} 直接止损"
+                reason = f"现价 {last:.2f} 已跌破20日低点({low20:.2f})，按风控纪律止损降仓"
             actions.append({
-                "priority": 2,
+                "priority": 1,
                 "code": code,
                 "name": h["name"],
                 "board_label": h["board_label"],
                 "sector": sector,
                 "side": "sell",
-                "action": "减冗余退出",
+                "exec_type": "sell_now",
+                "exec_label": "🔴 立即卖出",
+                "action": "立即清仓（已破20日低）" if sq == qty else "立即止损减仓（已破20日低）",
                 "suggested_qty": sq,
                 "lot_note": lnote,
-                "trigger_zone": trig,
-                "stop_line": f"{stop_2atr:.2f} (2×ATR) / 20日低 {low20:.2f}",
-                "reason": f"与 {partner['name']}({partner['code']}) 相关系数 {partner['corr']:.2f}，属同板块弱腿/高波腿",
+                "do_now": f"现价 {last:.2f} 已破20日低({low20:.2f})，开盘/现价直接{sell_verb} {sq:,} 股",
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": f"不用等反弹！现价 {last:.2f} 已跌破20日低 {low20:.2f}，开盘/现价直接{sell_verb} {sq:,} 股",
+                "stop_line": f"已破20日低 {low20:.2f}（下方2×ATR {stop_2atr:.2f}）",
+                "reason": reason,
                 "mv": h["mv"],
             })
+        elif need_reduce and code in weak_legs:
+            partner = weak_legs[code]
+            sq, lnote = valid_sell_qty(code, qty, 0.5)
+            sell_verb = "全卖" if sq == qty else "卖出"
+            reason = f"与 {partner['name']}({partner['code']}) 相关系数 {partner['corr']:.2f}，属同板块弱腿，按缩仓纪律退出"
+            if ma20 > 0 and last >= ma20:
+                actions.append({
+                    "priority": 1,
+                    "code": code,
+                    "name": h["name"],
+                    "board_label": h["board_label"],
+                    "sector": sector,
+                    "side": "sell",
+                    "exec_type": "sell_now",
+                    "exec_label": "🔴 立即卖出",
+                    "action": "立即清仓（已到反抽卖点）" if sq == qty else "立即减仓（已到反抽卖点）",
+                    "suggested_qty": sq,
+                    "lot_note": lnote,
+                    "do_now": f"现价 {last:.2f} 已站上 MA20({ma20:.2f})，开盘/现价直接{sell_verb} {sq:,} 股",
+                    "upper_trigger": "",
+                    "lower_stop": "",
+                    "trigger_zone": f"已到卖点！开盘/现价 {last:.2f} 附近直接{sell_verb} {sq:,} 股",
+                    "stop_line": stop_line_normal,
+                    "reason": reason,
+                    "mv": h["mv"],
+                })
+            else:
+                sell_hi = max(ma20, ma60)
+                rebound_s = f"{ma20:.2f}–{sell_hi:.2f}" if sell_hi > ma20 * 1.005 else f"{ma20:.2f}"
+                rem_s = "（全清）" if sq == qty else f"（先卖一半，余 {qty - sq:,} 股）"
+                upper_trig = f"反抽到 {rebound_s}（MA20）附近挂限价卖 {sq:,} 股{rem_s}"
+                lower_stp = f"跌破 {stop_trig:.2f}（{stop_trig_lbl}）立刻止损卖 {sq:,} 股"
+                actions.append({
+                    "priority": 2,
+                    "code": code,
+                    "name": h["name"],
+                    "board_label": h["board_label"],
+                    "sector": sector,
+                    "side": "sell",
+                    "exec_type": "sell_conditional",
+                    "exec_label": "🟠 设条件卖单",
+                    "action": "先不市价卖·设条件卖单",
+                    "suggested_qty": sq,
+                    "lot_note": lnote,
+                    "do_now": f"现价 {last:.2f} 先不市价卖｜涨到 {ma20:.2f} 挂卖 {sq:,} 股，或跌破 {stop_trig:.2f} 止损卖 {sq:,} 股",
+                    "upper_trigger": upper_trig,
+                    "lower_stop": lower_stp,
+                    "trigger_zone": f"现价 {last:.2f} 先不市价卖｜↗️ 涨到 {rebound_s} 挂卖 {sq:,} 股｜↘️ 跌破 {stop_trig:.2f} 止损卖 {sq:,} 股",
+                    "stop_line": stop_line_normal,
+                    "reason": reason,
+                    "mv": h["mv"],
+                })
         elif trend == "趋势走强":
             trim_q, trim_note = valid_sell_qty(code, qty, 0.30)
+            guard = max(stop_2atr, ma20) if ma20 < last else stop_2atr
+            guard_lbl = "MA20" if (ma20 < last and ma20 >= stop_2atr) else "2×ATR"
+            do_now = f"今日不用买卖（持有 {qty:,} 股）｜不破 {guard:.2f}({guard_lbl}) 拿着，冲高 {target_1_5r:.2f} 可减 {trim_q:,} 股"
+            stop_s = (
+                f"{guard:.2f}({guard_lbl}) / {stop_2atr:.2f}(2×ATR)"
+                if guard_lbl == "MA20" and abs(guard - stop_2atr) >= 0.01
+                else f"{stop_2atr:.2f}(2×ATR)"
+            )
             actions.append({
                 "priority": 3,
                 "code": code,
@@ -855,17 +941,23 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "board_label": h["board_label"],
                 "sector": sector,
                 "side": "hold",
-                "action": "持有·上移防线",
+                "exec_type": "hold",
+                "exec_label": "⚪ 暂不动",
+                "action": "暂不动·继续持有",
                 "suggested_qty": 0,
                 "lot_note": f"暂全持 {qty:,} 股（若冲高 {target_1_5r:.2f} 滞涨可顺势减 {trim_q:,} 股：{trim_note}）",
-                "trigger_zone": f"持有为主；若冲高 {target_1_5r:.2f} 滞涨可减 {trim_q:,} 股落袋；回踩守 {ma20:.2f}（MA20）",
-                "stop_line": f"移动防线 {stop_2atr:.2f} (2×ATR) / MA20 {ma20:.2f}",
+                "do_now": do_now,
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": do_now,
+                "stop_line": stop_s,
                 "reason": "同时站上 MA20 与 MA60，趋势强于组合，移防线不猜顶",
                 "mv": h["mv"],
             })
         elif trend == "反弹修复":
             extra_sec = f"；{sector}板块持2只，后续择强留一" if sec_counts[sector] >= 2 else ""
             partner_note = "；冗余对相对较强腿" if code in keep_partners else ""
+            do_now = f"今日不用买卖（持有 {qty:,} 股）｜收盘不破 MA20({ma20:.2f}) 继续拿着，跌破减半"
             actions.append({
                 "priority": 3,
                 "code": code,
@@ -873,16 +965,22 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "board_label": h["board_label"],
                 "sector": sector,
                 "side": "hold",
-                "action": "暂留观察·守 MA20",
+                "exec_type": "hold",
+                "exec_label": "⚪ 暂不动",
+                "action": "暂不动·守MA20",
                 "suggested_qty": 0,
                 "lot_note": f"暂持 {qty:,} 股",
-                "trigger_zone": f"站稳 MA20（{ma20:.2f}）上方观察突破 MA60（{ma60:.2f}）；收盘破 MA20 减半{extra_sec}",
-                "stop_line": f"{stop_2atr:.2f} (2×ATR) / MA20 {ma20:.2f}",
-                "reason": f"已收复 MA20 但未越 MA60（{ma60:.2f}）{partner_note}",
+                "do_now": do_now,
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": do_now,
+                "stop_line": f"{ma20:.2f}(MA20) / {stop_2atr:.2f}(2×ATR)",
+                "reason": f"已收复 MA20 但未越 MA60（{ma60:.2f}）{partner_note}{extra_sec}",
                 "mv": h["mv"],
             })
         else:
             cut_q, cut_note = valid_sell_qty(code, qty, 0.50)
+            do_now = f"今日不用买卖（持有 {qty:,} 股）｜跌破 {stop_trig:.2f}({stop_trig_lbl}) 再立刻减 {cut_q:,} 股"
             actions.append({
                 "priority": 3,
                 "code": code,
@@ -890,11 +988,16 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "board_label": h["board_label"],
                 "sector": sector,
                 "side": "hold",
-                "action": "谨慎观察·严守防线",
+                "exec_type": "hold",
+                "exec_label": "⚪ 暂不动",
+                "action": "暂不动·盯紧止损",
                 "suggested_qty": 0,
                 "lot_note": f"暂持 {qty:,} 股（若破位至少减 {cut_q:,} 股：{cut_note}）",
-                "trigger_zone": f"破双均线状态；跌破 20日低 {low20:.2f} 或 {stop_2atr:.2f} 果断减 {cut_q:,} 股，反抽 MA60（{ma60:.2f}）重估",
-                "stop_line": f"20日低 {low20:.2f} / {stop_2atr:.2f} (2×ATR)",
+                "do_now": do_now,
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": do_now,
+                "stop_line": stop_line_normal,
                 "reason": "虽暂作板块保留腿，但仍低于双均线，不可再扛深跌",
                 "mv": h["mv"],
             })
@@ -915,6 +1018,7 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
             prev_close=float(w["preclose"]),
         )
         if floor_breached or open_cnt >= limits.target_max_positions:
+            do_now = f"今日不买｜需先缩仓至 ≤{limits.target_max_positions - 1} 只后再考虑"
             actions.append({
                 "priority": 4,
                 "code": code,
@@ -922,31 +1026,43 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "board_label": w["board_label"],
                 "sector": w["sector"],
                 "side": "watch",
-                "action": "观望·暂不新开",
+                "exec_type": "watch",
+                "exec_label": "⏸ 暂不买",
+                "action": "暂不买（持仓超上限）",
                 "suggested_qty": 0,
                 "lot_note": f"名额已满（{open_cnt} ≥ {limits.target_max_positions}）；待缩仓后按现金理论参考 ≤ {theo_qty:,} 股",
-                "trigger_zone": f"前置条件：先缩仓至 ≤{limits.target_max_positions - 1} 只，且放量站稳 MA20（{w['ma20']:.2f}）",
-                "stop_line": f"{w['stop_2atr']:.2f} (2×ATR) → {w['target_1_5r']:.2f} (1.5R)",
+                "do_now": do_now,
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": do_now,
+                "stop_line": f"{w['stop_2atr']:.2f}(2×ATR) → {w['target_1_5r']:.2f}(1.5R)",
                 "reason": w["sizing_reason"],
                 "mv": 0.0,
             })
         elif w["sizing_decision"] == "APPROVED" and w["trend_state"] == "趋势走强":
+            do_now = f"回踩 MA20({w['ma20']:.2f}) 不破时买 ≤{int(w['sizing_qty']):,} 股，止损 {w['stop_2atr']:.2f}，目标 {w['target_1_5r']:.2f}"
             actions.append({
-                "priority": 4,
+                "priority": 2,
                 "code": code,
                 "name": w["name"],
                 "board_label": w["board_label"],
                 "sector": w["sector"],
                 "side": "buy",
-                "action": "条件触发可买入",
+                "exec_type": "buy_conditional",
+                "exec_label": "🟢 条件买入",
+                "action": f"条件买入 ≤{int(w['sizing_qty']):,} 股",
                 "suggested_qty": int(w["sizing_qty"]),
                 "lot_note": f"风控核准 ≤ {int(w['sizing_qty']):,} 股",
-                "trigger_zone": f"MA20（{w['ma20']:.2f}）上方回踩不破介入，目标 {w['target_1_5r']:.2f}",
-                "stop_line": f"{w['stop_2atr']:.2f} (2×ATR)",
+                "do_now": do_now,
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": do_now,
+                "stop_line": f"{w['stop_2atr']:.2f}(2×ATR)",
                 "reason": "持仓名额充足且站上双均线，符合 1.5% 风险与 ≥1.5x 盈亏比",
                 "mv": 0.0,
             })
         else:
+            do_now = f"今日不买｜等放量站稳 MA20({w['ma20']:.2f}) 与 MA60({w['ma60']:.2f})"
             actions.append({
                 "priority": 4,
                 "code": code,
@@ -954,16 +1070,43 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "board_label": w["board_label"],
                 "sector": w["sector"],
                 "side": "watch",
-                "action": "观望·等站稳均线",
+                "exec_type": "watch",
+                "exec_label": "⏸ 暂不买",
+                "action": "暂不买（未走强）",
                 "suggested_qty": 0,
                 "lot_note": f"名额允许（若触发信号核准 {int(w['sizing_qty']):,} 股）" if w["sizing_qty"] > 0 else w["sizing_reason"],
-                "trigger_zone": f"等待放量站稳 MA20（{w['ma20']:.2f}）与 MA60（{w['ma60']:.2f}）",
-                "stop_line": f"{w['stop_2atr']:.2f} (2×ATR) → {w['target_1_5r']:.2f} (1.5R)",
+                "do_now": do_now,
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": do_now,
+                "stop_line": f"{w['stop_2atr']:.2f}(2×ATR) → {w['target_1_5r']:.2f}(1.5R)",
                 "reason": f"当前 {w['trend_state']}（60日年化波动 {w['vol60']:.1%}）",
                 "mv": 0.0,
             })
 
     actions.sort(key=lambda x: (x["priority"], -float(x.get("mv") or 0.0), x["code"]))
+
+    sell_now_list = [a for a in actions if a["exec_type"] == "sell_now"]
+    sell_cond_list = [a for a in actions if a["exec_type"] == "sell_conditional"]
+    buy_list = [a for a in actions if a["exec_type"] == "buy_conditional"]
+    hold_list = [a for a in actions if a["exec_type"] == "hold"]
+
+    hl_parts: list[str] = []
+    if sell_now_list:
+        names_s = "、".join(f"{a['name']} {a['suggested_qty']:,}股" for a in sell_now_list)
+        hl_parts.append(f"🔴 立即卖出 {len(sell_now_list)} 只（{names_s}）")
+    else:
+        hl_parts.append("✅ 无需立即卖出")
+    if sell_cond_list:
+        names_c = "、".join(f"{a['name']} {a['suggested_qty']:,}股" for a in sell_cond_list)
+        hl_parts.append(f"🟠 设条件卖单 {len(sell_cond_list)} 只（{names_c}）")
+    if buy_list:
+        hl_parts.append(f"🟢 条件买入 {len(buy_list)} 只（{'、'.join(a['name'] for a in buy_list)}）")
+    else:
+        hl_parts.append("今日不买新股")
+    if hold_list:
+        hl_parts.append(f"其余 {len(hold_list)} 只持仓暂不动")
+    headline = " ｜ ".join(hl_parts)
 
     sold_map = {a["code"]: a["suggested_qty"] for a in actions if a["priority"] in (1, 2) and a["side"] == "sell" and a["suggested_qty"] > 0}
     cash_freed = round(sum(q * float(holdings_by_code[c]["last"]) for c, q in sold_map.items()), 2)
@@ -982,14 +1125,15 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
     after_risk_pct = round(after_risk / equity, 4) if equity > 0 else 0.0
 
     contingencies = [
-        f"【高开反抽预案】若 Priority 1/2 待减标的（如 {'/'.join(holdings_by_code[c]['name'] for c in sold_map) or '碎仓/弱腿'}）开盘高开或盘中反抽至 MA20 附近，按清单分批/整清兑现，不因盘中小反弹取消缩仓纪律。",
-        "【急跌破位预案】盘中任意持仓有效跌破各自 2×ATR 止损位（或收盘跌破 20 日低点），优先减仓或止损，确保不放大单日回撤。",
+        f"【立即卖出执行】🔴 标记的标的不用等反弹，开盘/现价直接按参考股数卖出（挂买一或限价小幅让价确保成交）。",
+        f"【条件卖单设置】🟠 标记的标的先不市价割，在券商 APP 设两头条件单：上沿挂限价卖单，下沿设破位止损卖出（任一先触发即撤另一边）。",
         f"【15% 硬地板熔断】若账户总权益盘中逼近或跌破 ¥{equity_floor:,.2f}，立即暂停一切新开仓，对所有 MA20 下方弱势持仓执行至少减半保护。",
     ]
 
     return {
         "for_date": next_date,
-        "summary": f"{next_date} 重点：优先处理 {len(sold_map)} 笔减仓/清碎仓（预计回笼现金 ¥{cash_freed:,.0f}），持仓降至 {after_holdings} 只、仓位降到 {after_pos_ratio:.1%}；其余持仓严守 2×ATR 防线；自选暂观望。",
+        "headline": headline,
+        "summary": headline,
         "actions": [{k: v for k, v in a.items() if k != "mv"} for a in actions],
         "after_priority_1_2": {
             "reduced_count": len(sold_map),
@@ -1016,17 +1160,19 @@ def render_action_plan_md(rep: dict[str, Any]) -> str:
         "",
         f"- 账户权益：¥{acc.get('equity', 0):,.2f}（仓位 {acc.get('position_ratio', 0):.2%}，现金 ¥{acc.get('cash', 0):,.2f}）",
         f"- 15% 硬地板：¥{acc.get('equity_floor', 0):,.2f}（当前缓冲 ¥{acc.get('remaining_dd_budget', 0):,.2f}）",
-        f"- 核心目标：{plan.get('summary', '')}",
+        f"- **今日一句话结论**：{plan.get('headline') or plan.get('summary', '')}",
         "",
-        "## 逐只操作清单（按优先级排序）",
+        "## 逐只操作清单（按执行紧迫度排序）",
         "",
-        "| 优先级 | 代码 | 名称 | 板块 | 动作 | 建议股数 | 触发价格区间 | 防守止损线 | 依据 |",
-        "|---|---|---|---|---|---:|---|---|---|",
+        "| 指令 | 代码 | 名称 | 参考股数 | 现在怎么做（明确操作） | 防线/止损 | 依据 |",
+        "|---|---|---|---:|---|---|---|",
     ]
     for a in plan.get("actions") or []:
         qty_s = f"{a['suggested_qty']:,}" if a.get("suggested_qty") else "0"
+        lbl = a.get("exec_label") or f"P{a.get('priority', '')} {a.get('action', '')}"
+        do_now = a.get("do_now") or a.get("trigger_zone") or ""
         lines.append(
-            f"| P{a['priority']} | {a['code']} | {a['name']} | {a['board_label']}·{a['sector']} | {a['action']} | {qty_s} | {a['trigger_zone']} | {a['stop_line']} | {a['reason']}（{a['lot_note']}） |"
+            f"| {lbl} | {a['code']} | {a['name']} | {qty_s} | {do_now} | {a['stop_line']} | {a['reason']}（{a['lot_note']}） |"
         )
     lines.extend([
         "",
@@ -1035,7 +1181,7 @@ def render_action_plan_md(rep: dict[str, Any]) -> str:
         f"- 现金 / 仓位：¥{acc.get('cash', 0):,.2f} ({acc.get('position_ratio', 0):.1%}) → **¥{after.get('cash', 0):,.2f} ({after.get('position_ratio', 0):.1%})**",
         f"- 2×ATR 同步止损总风险：¥{acc.get('total_2atr_stop_risk', 0):,.2f} ({acc.get('total_2atr_stop_risk_pct', 0):.2%}) → **¥{after.get('total_2atr_stop_risk', 0):,.2f} ({after.get('total_2atr_stop_risk_pct', 0):.2%})**",
         "",
-        "## 盘中应急预案",
+        "## 执行说明",
     ])
     for c in plan.get("contingencies") or []:
         lines.append(f"- {c}")
@@ -1832,15 +1978,34 @@ def render_html(rep: dict[str, Any]) -> str:
         else f"<div class='banner ok'>🛡 15% 防火墙正常 · 距硬地板（{_money(acc.get('equity_floor'))}）尚余缓冲 {_money(acc.get('remaining_dd_budget'))} · 当前 2×ATR 同步止损总风险 {_money(acc.get('total_2atr_stop_risk'))}（{_pct(acc.get('total_2atr_stop_risk_pct'))}）</div>"
     )
 
+    def _pill_cls(a: dict[str, Any]) -> str:
+        et = a.get("exec_type") or ""
+        if et == "sell_now":
+            return "p-now"
+        if et == "sell_conditional":
+            return "p-cond"
+        if et == "buy_conditional":
+            return "p-buy"
+        if et == "hold":
+            return "p-hold"
+        if a.get("side") == "sell":
+            return "p-now" if int(a.get("priority", 2)) == 1 else "p-cond"
+        if a.get("side") == "buy":
+            return "p-buy"
+        if a.get("side") == "hold":
+            return "p-hold"
+        return "p-watch"
+
+    def _exec_lbl(a: dict[str, Any]) -> str:
+        return str(a.get("exec_label") or f"P{a.get('priority', '')} {a.get('action', '')}")
+
     plan_rows = "".join(
-        f"<tr><td><span class='tag {'p-sell' if a['side']=='sell' else ('p-hold' if a['side']=='hold' else 'p-watch')}'>P{a['priority']}</span></td>"
-        f"<td class='mono'>{_esc(a['code'])}</td><td>{_esc(a['name'])}</td>"
-        f"<td><span class='tag'>{_esc(a['board_label'])}</span> {_esc(a['sector'])}</td>"
-        f"<td><strong>{_esc(a['action'])}</strong></td>"
+        f"<tr><td><span class='tag {_pill_cls(a)}'>{_esc(_exec_lbl(a))}</span></td>"
+        f"<td class='mono'>{_esc(a['code'])}</td><td>{_esc(a['name'])}<div class='small muted'>{_esc(a['board_label'])}·{_esc(a['sector'])}</div></td>"
         f"<td class='num mono'>{a['suggested_qty']:,}<div class='small muted'>{_esc(a['lot_note'])}</div></td>"
-        f"<td>{_esc(a['trigger_zone'])}</td>"
-        f"<td class='mono'>{_esc(a['stop_line'])}</td>"
-        f"<td class='muted'>{_esc(a['reason'])}</td></tr>"
+        f"<td class='wrap-cell'><strong>{_esc(a.get('do_now') or a['trigger_zone'])}</strong></td>"
+        f"<td class='mono wrap-cell'>{_esc(a['stop_line'])}</td>"
+        f"<td class='muted wrap-cell'>{_esc(a['reason'])}</td></tr>"
         for a in (plan.get("actions") or [])
     )
     contingencies_li = "".join(f"<li>{_esc(c)}</li>" for c in (plan.get("contingencies") or []))
@@ -1913,15 +2078,20 @@ a {{ color:#8ab4f8; text-decoration:none; }} a:hover {{ text-decoration:underlin
 .banner {{ padding:10px 14px; border-radius:6px; font-weight:600; border:1px solid; }}
 .banner.ok {{ background:rgba(48,164,108,.12); border-color:rgba(48,164,108,.45); color:#8de8b5; }}
 .banner.danger {{ background:rgba(229,72,77,.15); border-color:rgba(229,72,77,.6); color:#ff8589; }}
+.headline-box {{ background:rgba(245,166,35,.10); border:1px solid rgba(245,166,35,.45); border-radius:6px; padding:10px 12px; margin-bottom:10px; font-size:13px; color:#ffe3a3; line-height:1.55; }}
 .preview-box {{ background:var(--panel2); border:1px solid var(--border); border-radius:6px; padding:10px 12px; margin-bottom:10px; display:flex; flex-wrap:wrap; gap:16px; font-size:12px; }}
 .tbl-wrap {{ overflow-x:auto; }}
 table {{ width:100%; border-collapse:collapse; font-size:12px; white-space:nowrap; }}
 th, td {{ padding:7px 8px; border-bottom:1px solid var(--border); text-align:left; vertical-align:top; }}
 th {{ color:var(--muted); background:var(--panel2); }}
+.wrap-cell {{ white-space:normal; min-width:190px; max-width:340px; line-height:1.45; }}
 .num, th.num {{ text-align:right; }} .mono {{ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }}
 .up {{ color:var(--up); }} .down {{ color:var(--down); }} .muted {{ color:var(--muted); }} .small {{ font-size:11px; }} .warn {{ color:#f5a623; }}
-.tag {{ display:inline-block; padding:1px 6px; border-radius:4px; font-size:11px; background:var(--panel2); border:1px solid var(--border); }}
+.tag {{ display:inline-block; padding:2px 7px; border-radius:4px; font-size:11px; background:var(--panel2); border:1px solid var(--border); font-weight:600; }}
 .warn-tag {{ border-color:rgba(245,166,35,.5); color:#f7b955; }}
+.p-now {{ background:rgba(229,72,77,.18); border-color:rgba(229,72,77,.7); color:#ff9699; }}
+.p-cond {{ background:rgba(245,166,35,.15); border-color:rgba(245,166,35,.65); color:#ffd166; }}
+.p-buy {{ background:rgba(48,164,108,.18); border-color:rgba(48,164,108,.65); color:#8de8b5; }}
 .p-sell {{ border-color:rgba(245,166,35,.6); color:#ffd166; }}
 .p-hold {{ border-color:rgba(91,141,239,.6); color:#8ab4f8; }}
 .p-watch {{ border-color:var(--border); color:var(--muted); }}
@@ -1953,13 +2123,14 @@ ul {{ margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:12px; }}
   {banner}
   <section class="panel">
     <h2>次日操作指导清单（{_esc(plan.get('for_date'))} 开盘前确认 · 人工在券商 APP 下单）</h2>
+    <div class="headline-box">⚡ <strong>今日一句话结论：</strong>{_esc(plan.get('headline') or plan.get('summary'))}</div>
     <div class="preview-box">
       <span><strong>执行 P1+P2 后预演：</strong>持仓 {acc.get('holdings_count')} 只 → <strong>{after.get('holdings_count')} 只</strong></span>
       <span>回笼现金 <strong>{_money(after.get('cash_freed'))}</strong>（总现金 → <strong>{_money(after.get('cash'))}</strong>，仓位 → <strong>{_pct(after.get('position_ratio'))}</strong>）</span>
       <span>2×ATR 同步止损总风险：{_pct(acc.get('total_2atr_stop_risk_pct'))} → <strong>{_pct(after.get('total_2atr_stop_risk_pct'))}</strong></span>
     </div>
     <div class="tbl-wrap"><table><thead><tr>
-      <th>级</th><th>代码</th><th>名称</th><th>板块</th><th>建议动作</th><th class="num">参考股数</th><th>触发价区间</th><th>防守止损线</th><th>依据</th>
+      <th>指令</th><th>代码</th><th>名称 / 板块</th><th class="num">参考股数</th><th>现在怎么做（明确操作）</th><th>防线 / 止损</th><th>依据</th>
     </tr></thead><tbody>{plan_rows}</tbody></table></div>
     <ul>{contingencies_li}</ul>
   </section>
