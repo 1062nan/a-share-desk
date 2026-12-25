@@ -176,6 +176,8 @@ def _classify_announcement(title: str) -> str:
     t = str(title or "")
     if any(k in t for k in _SEVERE_REDLINE_KWS):
         return "severe_redline"
+    if "员工持股" in t and "回购注销" in t:
+        return "neutral"
     bear = sum(1 for k in _BEARISH_ANN_KWS if k in t)
     bull = sum(1 for k in _BULLISH_ANN_KWS if k in t)
     if bear > 0 and bear >= bull:
@@ -882,10 +884,22 @@ def evaluate_stock_fundamental(
     if (not is_financial) and eps is not None and ocf_ps is not None and eps > 0 and ocf_ps < 0:
         watch_flags.append(f"盈利现金流背离(EPS {eps:.2f} 但每股经营现金流 {ocf_ps:.2f})")
 
+    if (not is_financial) and deduct_np is not None and ocf_ps is not None and deduct_np < 0 and ocf_ps < 0:
+        watch_flags.append(f"扣非与经营现金流双负(每股现金流 {ocf_ps:.2f})")
+
+    profit_inflection = bool(
+        pe_ttm is not None
+        and pe_ttm > 0
+        and deduct_np_yoy is not None
+        and deduct_np_yoy >= 50.0
+        and rev_yoy is not None
+        and rev_yoy >= 10.0
+    )
     valuation_stretched = bool(
         pe_ttm is not None
         and (pe_ttm > 120.0 or pe_ttm < 0)
         and (rev_yoy is None or rev_yoy < 25.0)
+        and (not profit_inflection)
         and (fwd_pe_next is None or fwd_pe_next > 80.0)
     )
     if valuation_stretched:
@@ -986,11 +1000,21 @@ def evaluate_stock_fundamental(
     }
     fund_score = sum(subscores.values())
 
+    has_severe_watch = any(
+        any(k in wf for k in ("业绩增速承压", "偏空公告", "大额解禁", "双负"))
+        for wf in watch_flags
+    )
     if red_flags:
         thesis_status = "broken"
     elif fund_score >= 68 and (
         len(watch_flags) == 0
-        or (len(watch_flags) == 1 and valuation_stretched and rev_yoy is not None and rev_yoy >= 25.0)
+        or (
+            len(watch_flags) == 1
+            and not has_severe_watch
+            and rev_yoy is not None
+            and rev_yoy >= 25.0
+            and (valuation_stretched or fund_score >= 72)
+        )
     ):
         thesis_status = "strong"
     elif fund_score >= 48 and len(watch_flags) <= 1:

@@ -370,19 +370,34 @@ def format_monitor_wecom_markdown(monitor_res: dict[str, Any], max_bytes: int = 
     if snapshots:
         lines.append("")
         lines.append("**📊 重点持仓实时快照**")
+        tier_map = {"core": "核心", "broken_exit": "排雷", "legacy_deep": "旧仓", "swing": "波段"}
+        status_icon_map = {"strong": "🟢", "intact": "🔵", "watch": "🟡", "broken": "🔴"}
         for s in snapshots[:12]:
             px = float(s.get("price") or 0.0)
             chg_pct = float(s.get("chg_pct") or 0.0)
+            tier_short = tier_map.get(str(s.get("effective_tier") or ""), "")
+            t_status = str(s.get("thesis_status") or "")
+            f_sc = s.get("fund_score")
+            fund_s = ""
+            if t_status and t_status != "unverified":
+                ic = status_icon_map.get(t_status, "⚪")
+                fund_s = f"{ic}{int(f_sc)}分" if f_sc is not None else ic
+            ul_days = s.get("urgent_unlock_days")
+            if ul_days is not None:
+                fund_s += f"({int(ul_days)}天解禁)"
+            meta_tag = f"[{tier_short}{'·' if (tier_short and fund_s) else ''}{fund_s}]" if (tier_short or fund_s) else ""
             dist = s.get("dist_stop_pct")
-            dist_s = f"｜距止损 {float(dist):+.1%}" if dist is not None else ""
+            stop_lbl = str(s.get("hard_stop_source") or "止损")
+            dist_s = f"｜距{stop_lbl} {float(dist):+.1%}" if dist is not None else ""
+            tag_prefix = f" {meta_tag}" if meta_tag else ""
             if s.get("is_priority_exit"):
                 p_icon = "🔴" if int(s.get("priority", 2)) == 1 else "🟠"
                 lines.append(
-                    f"- {p_icon} <font color=\"warning\">**{s['code']} {s['name']}**</font> `{px:.2f}` ({chg_pct:+.2%}){dist_s}｜**{s.get('action', '优先退出')}**"
+                    f"- {p_icon} <font color=\"warning\">**{s['code']} {s['name']}**</font>{tag_prefix} `{px:.2f}` ({chg_pct:+.2%}){dist_s}｜**{s.get('action', '优先退出')}**"
                 )
             else:
                 lines.append(
-                    f"- **{s['code']} {s['name']}** `{px:.2f}` ({chg_pct:+.2%}){dist_s}"
+                    f"- **{s['code']} {s['name']}**{tag_prefix} `{px:.2f}` ({chg_pct:+.2%}){dist_s}"
                 )
 
     lines.append("")

@@ -688,6 +688,7 @@ class DeskHandler(SimpleHTTPRequestHandler):
                         reset_baseline=False,
                         live=self.server.live,
                         send_notify=send_notify,
+                        refresh_fundamentals=bool(self.server.live),
                     )
                 rep = saved["report"]
                 self._send_json({
@@ -707,7 +708,7 @@ class DeskHandler(SimpleHTTPRequestHandler):
                 if rep_json.exists():
                     rep = self._upgrade_report_plan(json.loads(rep_json.read_text(encoding="utf-8")))
                 elif cfg:
-                    rep = personal.analyze_personal(cfg, data_dir=self.server.data_dir, live=self.server.live)
+                    rep = personal.analyze_personal(cfg, data_dir=self.server.data_dir, state_dir=self.server.state_dir, live=self.server.live)
                 else:
                     raise ValueError("尚未初始化个人持仓，无法生成操作指导。")
                 out = notify.push_personal_plan(rep, webhook_url=wh)

@@ -573,7 +573,13 @@ def evaluate_intraday_alerts(
 
     hm = dt.hour * 100 + dt.minute
     is_open_noise = 930 <= hm <= 945
+    is_midday_unconfirmed = 945 < hm < 1430
     is_close_confirm = 1430 <= hm <= 1500
+    idx_map = rep.get("indices") or {}
+    csi300_chg = float((idx_map.get("csi300") or {}).get("chg_pct") or 0.0)
+    chinext_chg = float((idx_map.get("chinext") or {}).get("chg_pct") or 0.0)
+    star50_chg = float((idx_map.get("star50") or {}).get("chg_pct") or 0.0)
+    broad_selloff = (csi300_chg <= -0.015) or (chinext_chg <= -0.02) or (star50_chg <= -0.02)
 
     holdings_snapshot: list[dict[str, Any]] = []
     for h in holdings:
@@ -612,34 +618,18 @@ def evaluate_intraday_alerts(
             stop_ref = max(stop_2atr, low20) if (stop_2atr > 0 and low20 > 0) else (stop_2atr or low20)
             stop_src = "20日低" if (low20 > 0 and low20 >= stop_2atr) else "2×ATR"
 
-        dist_stop = round(px / stop_ref - 1.0, 4) if (stop_ref > 0 and px > 0) else None
-        holdings_snapshot.append({
-            "code": c,
-            "name": h["name"],
-            "board_label": h.get("board_label") or ashare.board_label(c),
-            "sector": h.get("sector") or "",
-            "regime": regime,
-            "rsi14": round(rsi14, 1),
-            "price": round(px, 2),
-            "preclose": round(pre, 2),
-            "chg_pct": round(chg_pct, 4),
-            "mv": float(h.get("mv") or round(px * qty, 2)),
-            "hard_stop": round(stop_ref, 2),
-            "stop_2atr": stop_2atr,
-            "low20": low20,
-            "dist_stop_pct": dist_stop,
-            "is_priority_exit": is_exit,
-            "priority": int(plan.get("priority", 3)),
-            "action": str(plan.get("action") or "持有观察"),
-            "suggested_qty": int(plan.get("suggested_qty") or 0),
-        })
-
         stock_news = news_by_code.get(c, [])
         has_bearish_news = any(n.get("sentiment") == "bearish" for n in stock_news)
         thesis_status = str(h.get("thesis_status") or "unverified")
+        thesis_label = str(h.get("thesis_label") or "")
         thesis_broken = thesis_status == "broken"
+        fund_score = h.get("fund_score")
+        urgent_ul = h.get("urgent_unlock") if isinstance(h.get("urgent_unlock"), dict) else None
+        urgent_unlock_days = urgent_ul.get("days_left") if urgent_ul else None
+        effective_tier = str(h.get("effective_tier") or ("broken_exit" if thesis_broken else ("legacy_deep" if regime == "legacy_deep" else "swing")))
         crash_line = -0.10 if board in ("chinext", "star") else -0.06
         is_crash = (chg_pct <= crash_line) or (prev_px > 0 and px > 0 and (px / prev_px - 1.0) <= -0.04)
+        is_emergency = bool(thesis_broken or is_crash or has_bearish_news or acc.get("floor_breached"))
         oversold_deferred = bool(
             regime == "legacy_deep"
             and rsi14 < 30.0
@@ -649,13 +639,53 @@ def evaluate_intraday_alerts(
             and not is_crash
         )
 
-        # 2. 跌破锚定硬防线（区分：超卖暂缓、早盘 09:30-09:45 防针尖、正式破位/利空或排雷取消保护）
+        snap_action = str(plan.get("action") or "持有观察")
+        snap_priority = int(plan.get("priority", 3))
+        if (
+            (is_open_noise or is_midday_unconfirmed)
+            and not is_emergency
+            and plan.get("exec_type") == "sell_now"
+            and "碎仓" not in snap_action
+            and "反抽卖点" not in snap_action
+        ):
+            snap_action = "盘中破防线·待14:30尾盘确认"
+            snap_priority = 2
+
+        dist_stop = round(px / stop_ref - 1.0, 4) if (stop_ref > 0 and px > 0) else None
+        holdings_snapshot.append({
+            "code": c,
+            "name": h["name"],
+            "board_label": h.get("board_label") or ashare.board_label(c),
+            "sector": h.get("sector") or "",
+            "regime": regime,
+            "effective_tier": effective_tier,
+            "thesis_status": thesis_status,
+            "thesis_label": thesis_label,
+            "fund_score": fund_score,
+            "urgent_unlock_days": urgent_unlock_days,
+            "rsi14": round(rsi14, 1),
+            "price": round(px, 2),
+            "preclose": round(pre, 2),
+            "chg_pct": round(chg_pct, 4),
+            "mv": float(h.get("mv") or round(px * qty, 2)),
+            "hard_stop": round(stop_ref, 2),
+            "hard_stop_source": stop_src,
+            "stop_2atr": stop_2atr,
+            "low20": low20,
+            "dist_stop_pct": dist_stop,
+            "is_priority_exit": is_exit,
+            "priority": snap_priority,
+            "action": snap_action,
+            "suggested_qty": int(plan.get("suggested_qty") or 0),
+        })
+
+        # 2. 跌破锚定硬防线（区分：超卖暂缓、早盘 09:30-09:45 防针尖、盘中待14:30尾盘确认、正式破位/紧急情况）
         breach_lvl = stop_ref
         if px > 0 and breach_lvl > 0 and px <= breach_lvl:
             sq = int(plan.get("suggested_qty") or 0)
             if sq <= 0:
                 from desk import personal as _personal
-                sq, _ = _personal.valid_sell_qty(c, qty, 1.0 if (regime == "trend" or thesis_broken) else 0.5)
+                sq, _ = _personal.valid_sell_qty(c, qty, 0.5 if (regime == "legacy_deep" and not thesis_broken) else 1.0)
             if oversold_deferred:
                 _emit(
                     code=c,
@@ -668,7 +698,7 @@ def evaluate_intraday_alerts(
                     guidance=f"先观察 MA10({ma10:.2f}) 反抽卖窗；若跌破硬底 {defer_hard_stop:.2f} 或出利空立即止损。" if defer_hard_stop > 0 else f"先观察 MA10({ma10:.2f}) 反抽卖窗，严禁情绪化补仓；若出利空立即止损。",
                     direction="down",
                 )
-            elif is_open_noise and not is_crash and not has_bearish_news and not thesis_broken:
+            elif is_open_noise and not is_emergency:
                 _emit(
                     code=c,
                     rule="stop_breach",
@@ -680,12 +710,29 @@ def evaluate_intraday_alerts(
                     guidance="09:30–09:45 波动剧烈，先观察是否收脚；若 09:45 后仍压在防线下方或放量急跌再执行止损。",
                     direction="down",
                 )
+            elif is_midday_unconfirmed and not is_emergency:
+                _emit(
+                    code=c,
+                    rule="stop_breach",
+                    level="watch",
+                    name=h["name"],
+                    price=px,
+                    chg_pct=chg_pct,
+                    headline=f"盘中破{stop_src} {breach_lvl:.2f}（待14:30尾盘确认{'·大盘普跌' if broad_selloff else ''}）",
+                    guidance=(
+                        f"日线防线（{stop_src} {breach_lvl:.2f}）以收盘确认为准，当前为盘中试探"
+                        f"{'（创业板/科创普跌拖累，切忌恐慌齐砍）' if broad_selloff else ''}"
+                        f"，先不市价割；若 14:30–14:55 仍收不回 {breach_lvl:.2f} 上方，再按纪律卖出 {sq:,} 股（若盘中急杀或出利空再提前处理）。"
+                    ),
+                    direction="down",
+                )
             else:
                 cancel_note = (
                     "（基本面/合规排雷已取消暂缓）"
                     if thesis_broken
                     else ("（利空公告已取消超卖暂缓保护）" if (has_bearish_news and rsi14 < 30.0) else "")
                 )
+                confirm_tag = "尾盘确认：" if (is_close_confirm and not is_emergency) else ""
                 _emit(
                     code=c,
                     rule="stop_breach",
@@ -694,7 +741,7 @@ def evaluate_intraday_alerts(
                     price=px,
                     chg_pct=chg_pct,
                     headline=f"跌破{stop_src} {breach_lvl:.2f}{cancel_note}",
-                    guidance=f"现价 {px:.2f} 已穿破锚定防线 {breach_lvl:.2f}（{stop_src}），按纪律卖出 {sq:,} 股，绝不扛单。",
+                    guidance=f"{confirm_tag}现价 {px:.2f} 已穿破锚定防线 {breach_lvl:.2f}（{stop_src}），按纪律卖出 {sq:,} 股，绝不扛单。",
                     direction="down",
                 )
 
@@ -796,7 +843,7 @@ def evaluate_intraday_alerts(
             sq = int(plan.get("suggested_qty") or 0)
             if sq <= 0:
                 from desk import personal as _personal
-                sq, _ = _personal.valid_sell_qty(c, qty, 1.0 if regime == "trend" else 0.5)
+                sq, _ = _personal.valid_sell_qty(c, qty, 1.0 if (regime == "trend" or thesis_broken) else 0.5)
             _emit(
                 code=c,
                 rule="close_confirm_exit",
@@ -924,6 +971,7 @@ def evaluate_intraday_alerts(
         "mode": rep.get("mode"),
         "account": acc,
         "indices": rep.get("indices") or {},
+        "broad_selloff": broad_selloff,
         "alerts": alerts,
         "news": display_news,
         "new_news_count": len(unseen_news),
@@ -993,7 +1041,23 @@ def run_monitor_cycle(
             except Exception:  # noqa: BLE001
                 live_quotes = {}
 
-        rep = _personal.analyze_personal(cfg, data_dir=dt_dir, live=live, live_quotes=live_quotes or None)
+        from desk import fundamentals as _fund
+        fund_snap = None
+        try:
+            fund_snap = _fund.get_fundamentals_snapshot(
+                cfg, state_dir=st_dir, live=live, force=False, use_ai=False
+            )
+        except Exception:  # noqa: BLE001
+            fund_snap = _fund.load_cached_fundamentals(st_dir)
+
+        rep = _personal.analyze_personal(
+            cfg,
+            data_dir=dt_dir,
+            state_dir=st_dir,
+            live=live,
+            live_quotes=live_quotes or None,
+            fundamentals=fund_snap,
+        )
 
         stock_list = [
             {"code": str(h["code"]).zfill(6), "name": h.get("name") or h["code"], "sector": h.get("sector") or "", "held": True}

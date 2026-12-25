@@ -484,16 +484,22 @@ def analyze_personal(
             raw_tier = "auto"
         f_status = fview["thesis_status"]
         f_score = fview["fund_score"]
+        has_neg_watch = any(
+            any(k in wf for k in ("业绩增速承压", "偏空公告", "大额解禁", "双负"))
+            for wf in (fview.get("watch_flags") or [])
+        )
         if f_status == "broken":
             effective_tier = "broken_exit"
         elif raw_tier == "core":
             effective_tier = "core"
         elif raw_tier == "swing":
             effective_tier = "swing"
+        elif f_status == "strong" or (
+            f_status == "intact" and f_score is not None and int(f_score) >= 65 and not has_neg_watch
+        ):
+            effective_tier = "core"
         elif regime == "legacy_deep":
             effective_tier = "legacy_deep"
-        elif f_status == "strong" and (f_score is not None and int(f_score) >= 72):
-            effective_tier = "core"
         else:
             effective_tier = "swing"
 
@@ -1136,7 +1142,13 @@ def _strength_score(row: dict[str, Any]) -> float:
     vs_ma20 = float(row.get("vs_ma20_pct") or 0.0)
     vol60 = float(row.get("vol60") or 0.0)
     ret20 = float(row.get("ret_20d") or 0.0)
-    return trend_rank + 2.0 * vs_ma20 - 0.5 * vol60 + 0.5 * ret20
+    status_bonus = {"strong": 2.0, "intact": 0.5, "watch": -1.5, "broken": -10.0}.get(
+        str(row.get("thesis_status") or ""), 0.0
+    )
+    f_sc = row.get("fund_score")
+    score_bonus = ((float(f_sc) - 50.0) / 25.0) if f_sc is not None else 0.0
+    unlock_pen = -1.5 if isinstance(row.get("urgent_unlock"), dict) else 0.0
+    return trend_rank + 2.0 * vs_ma20 - 0.5 * vol60 + 0.5 * ret20 + status_bonus + score_bonus + unlock_pen
 
 
 def _add_business_days(start_date: str, n: int) -> str:
@@ -1391,7 +1403,9 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                     "mv": h["mv"],
                 })
         elif effective_tier in ("core", "swing") and broke_hard:
-            sq, lnote = valid_sell_qty(code, qty, 1.0)
+            frac = 0.5 if (effective_tier == "core" and regime == "legacy_deep") else 1.0
+            sq, lnote = valid_sell_qty(code, qty, frac)
+            sell_verb = "全卖" if sq == qty else "卖出"
             tier_name = "核心长线仓" if effective_tier == "core" else "趋势仓"
             actions.append({
                 "priority": 1,
@@ -1402,15 +1416,15 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "side": "sell",
                 "exec_type": "sell_now",
                 "exec_label": "🔴 立即卖出",
-                "action": f"立即清仓（破{hard_stop_src}）",
+                "action": f"立即{'清仓' if sq == qty else '止损减仓'}（破{hard_stop_src}）",
                 "suggested_qty": sq,
                 "lot_note": lnote,
-                "do_now": f"现价 {last:.2f} 已跌破锚定防线 {hard_stop:.2f}({hard_stop_src})，开盘/现价直接全卖 {sq:,} 股",
+                "do_now": f"现价 {last:.2f} 已跌破锚定防线 {hard_stop:.2f}({hard_stop_src})，开盘/现价直接{sell_verb} {sq:,} 股",
                 "upper_trigger": "",
                 "lower_stop": "",
-                "trigger_zone": f"不用等反弹！现价 {last:.2f} 已破锚定防线 {hard_stop:.2f}({hard_stop_src})，直接全卖 {sq:,} 股",
+                "trigger_zone": f"不用等反弹！现价 {last:.2f} 已破锚定防线 {hard_stop:.2f}({hard_stop_src})，直接{sell_verb} {sq:,} 股",
                 "stop_line": f"已破{hard_stop_src} {hard_stop:.2f}",
-                "reason": f"{tier_name}触及锚定只升不降防线({hard_stop_src})，果断全清保护本金/利润",
+                "reason": f"{tier_name}触及锚定只升不降防线({hard_stop_src})，果断{'全清' if sq == qty else '减半'}保护本金/利润",
                 "mv": h["mv"],
             })
         elif need_reduce and code in weak_legs and not (effective_tier == "core" and thesis_status == "strong"):
@@ -3066,7 +3080,7 @@ def main():
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     data_dir = Path(a.data_dir)
     rep_dir = Path(a.reports_dir)
-    rep = analyze_personal(cfg, data_dir=data_dir, live=not a.offline)
+    rep = analyze_personal(cfg, data_dir=data_dir, state_dir=cfg_path.parent, live=not a.offline)
 
     rep_dir.mkdir(parents=True, exist_ok=True)
     (rep_dir / "my_desk.json").write_text(json.dumps(rep, ensure_ascii=False, indent=1), encoding="utf-8")
