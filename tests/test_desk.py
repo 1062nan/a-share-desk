@@ -1832,11 +1832,418 @@ def test_plan_distinguishes_broken_low20_vs_conditional_sell():
     assert "↗️ **逢高卖**" in full_md and "↘️ **破位止损**" in full_md
 
 
+def _write_synth_daily_csv(path: Path, closes: list[float], *, spread: float = 0.015, start: str = "2026-06-01") -> None:
+    import pandas as pd
+
+    dates = pd.bdate_range(start=start, periods=len(closes))
+    rows = []
+    for d, c in zip(dates, closes):
+        rows.append({
+            "date": d.strftime("%Y-%m-%d"),
+            "open": round(c, 3),
+            "high": round(c * (1.0 + spread), 3),
+            "low": round(c * (1.0 - spread), 3),
+            "close": round(c, 3),
+            "volume": 100000.0,
+            "amount": round(c * 100000.0, 2),
+            "hfq_factor": 1.0,
+        })
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(path, index=False)
 
 
+def test_experiment_c_oversold_defer_and_anchored_chandelier_and_true_sizing(tmp_path):
+    from desk import personal
+
+    # ── A. 深套旧仓破 20 日低：RSI<30 暂缓双向条件单 vs RSI>=30 立即卖 vs 硬底/超时升级立即卖 ──
+    def _deep_rep(*, rsi14: float, defer_until: str | None = None, defer_hard_stop: float | None = None, as_of: str = "2026-12-23"):
+        return {
+            "as_of_date": as_of,
+            "next_trade_date": "2026-12-24",
+            "account": {"equity": 400000.0, "cash": 100000.0, "equity_floor": 340000.0, "floor_breached": False, "near_floor": False},
+            "holdings": [
+                {
+                    "code": "600011",
+                    "name": "测试深套甲",
+                    "board": "main",
+                    "board_label": "主板",
+                    "sector": "测试板块甲",
+                    "qty": 1000,
+                    "cost": 26.0,
+                    "last": 18.0,
+                    "mv": 18000.0,
+                    "weight_pct": 0.045,
+                    "pnl_pct": -0.3077,
+                    "dd120": -0.35,
+                    "regime": "legacy_deep",
+                    "rsi14": rsi14,
+                    "atr20": 1.2,
+                    "ma10": 20.0,
+                    "ma20": 21.0,
+                    "ma60": 24.0,
+                    "low20": 18.0,
+                    "low20_prior": 19.0,
+                    "stop_2atr": 15.6,
+                    "hard_stop": 19.0,
+                    "hard_stop_source": "20日低",
+                    "target_1_5r": 21.6,
+                    "risk_to_2atr": 0.0,
+                    "vol60": 0.45,
+                    "ret_20d": -0.15,
+                    "trend_state": "弱势承压",
+                    "odd_lot_note": "",
+                    "defer_until": defer_until,
+                    "defer_hard_stop": defer_hard_stop,
+                }
+            ],
+            "watchlist": [],
+            "redundant_pairs": [],
+        }
+
+    lim = personal.parse_limits({"max_further_drawdown": 0.15, "target_max_positions": 3})
+
+    p_defer = personal.build_next_day_plan(_deep_rep(rsi14=24.0), lim, "2026-12-24")
+    a_defer = p_defer["actions"][0]
+    assert a_defer["exec_type"] == "sell_conditional"
+    assert a_defer["priority"] == 2
+    assert a_defer["defer_hard_stop"] == 16.8
+    assert a_defer["defer_until"] == personal._add_business_days("2026-12-23", 10)
+    assert "超卖" in a_defer["do_now"] and "20.00" in a_defer["upper_trigger"]
+
+    p_non_os = personal.build_next_day_plan(_deep_rep(rsi14=38.0), lim, "2026-12-24")
+    assert p_non_os["actions"][0]["exec_type"] == "sell_now"
+    assert p_non_os["actions"][0]["priority"] == 1
+    assert "非超卖" in p_non_os["actions"][0]["do_now"]
+
+    p_hit_floor = personal.build_next_day_plan(_deep_rep(rsi14=24.0, defer_hard_stop=18.5, defer_until="2027-01-06"), lim, "2026-12-24")
+    assert p_hit_floor["actions"][0]["exec_type"] == "sell_now"
+    assert "跌破暂缓硬底" in p_hit_floor["actions"][0]["do_now"]
+
+    p_expired = personal.build_next_day_plan(_deep_rep(rsi14=24.0, defer_hard_stop=16.0, defer_until="2026-12-23", as_of="2026-12-23"), lim, "2026-12-24")
+    assert p_expired["actions"][0]["exec_type"] == "sell_now"
+    assert "满10日暂缓超时" in p_expired["actions"][0]["do_now"]
+
+    # ── B. 趋势仓锚定吊灯止损 / 保本线 / 2R 减半止盈 ──
+    data_dir = tmp_path / "data"
+    daily_dir = data_dir / "daily"
+    # 130 个交易日平稳上涨后急升再小幅回撤：last 低于 peak，吊灯止损应高于 20 日低且锚定 peak
+    closes_trend = [10.0 + i * 0.04 for i in range(115)] + [14.6, 15.0, 15.4, 15.8, 16.2, 16.5, 16.8, 17.0, 16.7, 16.5, 16.3, 16.1, 15.9, 15.7, 15.5]
+    _write_synth_daily_csv(daily_dir / "600012.csv", closes_trend, spread=0.01)
+    # 弱势基准（000300 收盘 < MA60）用于测试半仓降档；其余基准与交易日历用于离线保存测试
+    closes_weak_idx = [4000.0 - i * 4.0 for i in range(130)]
+    for bc in ("000300", "000905", "399006", "000688"):
+        _write_synth_daily_csv(data_dir / f"bench_{bc}.csv", closes_weak_idx, spread=0.005)
+    import pandas as pd
+    pd.DataFrame({"trade_date": [d.strftime("%Y-%m-%d") for d in pd.bdate_range(start="2026-06-01", periods=140)]}).to_csv(data_dir / "trade_cal.csv", index=False)
+    # 自选 600021：同板块（被 max_per_sector=1 拦）
+    _write_synth_daily_csv(daily_dir / "600021.csv", [20.0 + i * 0.05 for i in range(130)], spread=0.01)
+    # 自选 600022：独立板块但末端暴涨（chase_atr > 3.0，被防追高拦）
+    _write_synth_daily_csv(daily_dir / "600022.csv", [20.0] * 127 + [21.0, 23.0, 26.0], spread=0.01)
+    # 自选 600023：独立板块温和上行（通过全部 6 道门，验证真止损距与弱势指数半仓）
+    _write_synth_daily_csv(daily_dir / "600023.csv", [20.0 + i * 0.05 for i in range(130)], spread=0.01)
+
+    cfg_base = {
+        "cash": 200000.0,
+        "baseline_equity": 215500.0,
+        "limits": {"max_further_drawdown": 0.15, "target_max_positions": 3, "risk_per_trade": 0.015, "max_per_sector": 1, "max_chase_atr": 3.0},
+        "holdings": [
+            {"code": "600012", "name": "测试趋势甲", "sector": "测试板块甲", "qty": 1000, "cost": 10.0, "regime": "trend", "peak_price": 17.0, "initial_stop": 9.0, "tp1_done": False},
+        ],
+        "watchlist": [
+            {"code": "600021", "name": "测试同板块", "sector": "测试板块甲"},
+            {"code": "600022", "name": "测试追高股", "sector": "测试板块乙"},
+            {"code": "600023", "name": "测试合格股", "sector": "测试板块丙"},
+        ],
+    }
+    rep1 = personal.analyze_personal(cfg_base, data_dir=data_dir, live=False)
+    h1 = rep1["holdings"][0]
+    expected_chand = round(17.0 - 3.0 * h1["atr20"], 2)
+    expected_hard = round(max(h1["low20_prior"], 9.0, expected_chand), 2)
+    assert h1["regime"] == "trend"
+    assert h1["hard_stop"] == expected_hard
+    assert h1["hard_stop_source"] == "吊灯3ATR"
+
+    # 若 tp1_done=True 且保本线高于吊灯止损，应切换为保本线
+    cfg_be = {
+        **cfg_base,
+        "holdings": [
+            {"code": "600012", "name": "测试趋势甲", "sector": "测试板块甲", "qty": 1000, "cost": 16.5, "regime": "trend", "peak_price": 17.0, "initial_stop": 9.0, "tp1_done": True},
+        ],
+    }
+    rep_be = personal.analyze_personal(cfg_be, data_dir=data_dir, live=False)
+    h_be = rep_be["holdings"][0]
+    assert h_be["hard_stop"] == round(16.5 * 1.005, 2)
+    assert h_be["hard_stop_source"] == "保本线"
+
+    # 趋势仓达 2R 目标 -> 减半止盈保本；破锚定防线 -> 立即全清
+    rep_tp = dict(rep1)
+    rep_tp["holdings"] = [{**h1, "last": round(max(h1["tp1_price"], h1["hard_stop"]) + 1.0, 2), "tp1_done": False}]
+    plan_tp = personal.build_next_day_plan(rep_tp, personal.parse_limits(cfg_base["limits"]), "2026-12-24")
+    act_tp = next(a for a in plan_tp["actions"] if a["code"] == "600012")
+    assert act_tp["exec_type"] == "sell_conditional"
+    assert act_tp["suggested_qty"] == 500
+    assert "2R" in act_tp["action"] and "保本线" in act_tp["lower_stop"]
+
+    rep_brk = dict(rep1)
+    rep_brk["holdings"] = [{**h1, "last": round(h1["hard_stop"] - 0.1, 2)}]
+    plan_brk = personal.build_next_day_plan(rep_brk, personal.parse_limits(cfg_base["limits"]), "2026-12-24")
+    act_brk = next(a for a in plan_brk["actions"] if a["code"] == "600012")
+    assert act_brk["exec_type"] == "sell_now"
+    assert act_brk["suggested_qty"] == 1000
+
+    # ── C. 自选 6 道买点硬门 + 真止损距定仓 + 弱势指数 / 近地板半仓 ──
+    by_code = {a["code"]: a for a in rep1["next_day_plan"]["actions"]}
+    assert by_code["600021"]["exec_type"] == "watch"
+    assert "同板块" in by_code["600021"]["do_now"]
+    assert by_code["600022"]["exec_type"] == "watch"
+    assert "不追高" in by_code["600022"]["do_now"]
+
+    w_ok = next(w for w in rep1["watchlist"] if w["code"] == "600023")
+    raw_stop = round(max(0.01, min(float(w_ok["low20_prior"]), float(w_ok["last"]) - 2.0 * float(w_ok["atr20"]))), 2)
+    risk_dist = max(float(w_ok["last"]) - raw_stop, float(w_ok["atr20"]), 0.01)
+    assert w_ok["init_stop"] == round(max(0.01, float(w_ok["last"]) - risk_dist), 2)
+    assert w_ok["target_2r"] == round(float(w_ok["last"]) + 2.0 * risk_dist, 2)
+    assert w_ok["risk_scale"] == 0.5
+    assert by_code["600023"]["exec_type"] == "buy_conditional"
+    assert "已自动半仓" in by_code["600023"]["do_now"]
+
+    # 对比 risk_scale=1.0 vs 0.5（不受现金/单票上限约束）
+    lim_big = personal.parse_limits({"max_further_drawdown": 0.15, "risk_per_trade": 0.015, "max_single_name": 0.90})
+    q_full, _ = personal.size_personal_buy(
+        code="600023", entry=25.0, stop=23.0, target=29.0, equity=1000000.0, cash=500000.0,
+        equity_floor=850000.0, open_positions=0, limits=lim_big, risk_scale=1.0,
+    )
+    q_half, _ = personal.size_personal_buy(
+        code="600023", entry=25.0, stop=23.0, target=29.0, equity=1000000.0, cash=500000.0,
+        equity_floor=850000.0, open_positions=0, limits=lim_big, risk_scale=0.5,
+    )
+    assert q_full == 7500 and q_half == 3700
+
+    # 强势指数下仅触发 near_floor（回撤接近地板 5% 内）也应半仓
+    _write_synth_daily_csv(data_dir / "bench_000300.csv", [4000.0 + i * 3.0 for i in range(130)], spread=0.005)
+    cfg_nf = {**cfg_base, "baseline_equity": 240000.0}  # equity ~214.4k <= 240k * 0.90 = 216k
+    rep_nf = personal.analyze_personal(cfg_nf, data_dir=data_dir, live=False)
+    assert rep_nf["account"]["near_floor"] is True
+    assert next(w for w in rep_nf["watchlist"] if w["code"] == "600023")["risk_scale"] == 0.5
+
+    # ── D. save_and_rebuild_personal 持久化与 peak_price 单调递增 ──
+    state_dir = tmp_path / "state"
+    rep_dir = tmp_path / "reports"
+    res1 = personal.save_and_rebuild_personal(
+        {
+            **cfg_base,
+            "holdings": [
+                {
+                    "code": "600012",
+                    "name": "测试趋势甲",
+                    "sector": "测试板块甲",
+                    "qty": 1000,
+                    "cost": 10.0,
+                    "entry_date": "2026-10-10",
+                    "regime": "trend",
+                    "peak_price": 16.0,
+                    "initial_stop": 9.5,
+                    "tp1_done": True,
+                }
+            ],
+        },
+        state_dir=state_dir,
+        reports_dir=rep_dir,
+        data_dir=data_dir,
+        live=False,
+        refresh_history=False,
+        send_notify=False,
+    )
+    assert res1["config"]["holdings"][0]["peak_price"] == 16.0
+
+    # 第二次保存故意省略可选字段，cost 不变 -> 全部保留且 peak_price 不回退
+    res2 = personal.save_and_rebuild_personal(
+        {
+            **cfg_base,
+            "holdings": [
+                {"code": "600012", "name": "测试趋势甲", "sector": "测试板块甲", "qty": 1000, "cost": 10.0}
+            ],
+        },
+        state_dir=state_dir,
+        reports_dir=rep_dir,
+        data_dir=data_dir,
+        live=False,
+        refresh_history=False,
+        send_notify=False,
+    )
+    h_saved = res2["config"]["holdings"][0]
+    assert h_saved["entry_date"] == "2026-10-10"
+    assert h_saved["regime"] == "trend"
+    assert h_saved["peak_price"] >= 16.0
+    assert h_saved["initial_stop"] == 9.5
+    assert h_saved["tp1_done"] is True
+
+    # 第三次保存省略 initial_stop 且 cost 变动 >1% -> 重置 initial_stop，但 peak_price 仍单调不减
+    res3 = personal.save_and_rebuild_personal(
+        {
+            **cfg_base,
+            "holdings": [
+                {"code": "600012", "name": "测试趋势甲", "sector": "测试板块甲", "qty": 1000, "cost": 11.0}
+            ],
+        },
+        state_dir=state_dir,
+        reports_dir=rep_dir,
+        data_dir=data_dir,
+        live=False,
+        refresh_history=False,
+        send_notify=False,
+    )
+    h_reset = res3["config"]["holdings"][0]
+    assert "initial_stop" not in h_reset
+    assert h_reset["peak_price"] >= 16.0
 
 
+def test_monitor_open_noise_filter_and_close_confirm():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from desk import monitor
 
+    tz = ZoneInfo("Asia/Shanghai")
+    mon_cfg = monitor.parse_monitor_config({"enabled": True, "interval_minutes": 15, "cooldown_minutes": 60})
+    rep = {
+        "account": {"equity": 300000.0, "equity_floor": 255000.0, "floor_breached": False},
+        "holdings": [
+            {
+                "code": "600031",
+                "name": "测试主板趋势",
+                "board": "main",
+                "board_label": "主板",
+                "sector": "测试A",
+                "qty": 1000,
+                "cost": 18.0,
+                "last": 20.0,
+                "preclose": 20.0,
+                "ma10": 20.2,
+                "ma20": 20.5,
+                "high20": 22.0,
+                "low20": 19.7,
+                "low20_prior": 19.7,
+                "stop_2atr": 19.2,
+                "hard_stop": 19.7,
+                "hard_stop_source": "吊灯3ATR",
+                "regime": "trend",
+                "rsi14": 48.0,
+                "tp1_done": False,
+                "tp1_price": 21.0,
+            },
+            {
+                "code": "688031",
+                "name": "测试科创崩盘",
+                "board": "star",
+                "board_label": "科创板",
+                "sector": "测试B",
+                "qty": 400,
+                "cost": 50.0,
+                "last": 50.0,
+                "preclose": 50.0,
+                "ma10": 51.0,
+                "ma20": 52.0,
+                "high20": 55.0,
+                "low20": 48.0,
+                "low20_prior": 48.0,
+                "stop_2atr": 46.0,
+                "hard_stop": 48.0,
+                "hard_stop_source": "20日低",
+                "regime": "trend",
+                "rsi14": 42.0,
+                "tp1_done": False,
+                "tp1_price": 58.0,
+            },
+            {
+                "code": "600032",
+                "name": "测试深套超卖",
+                "board": "main",
+                "board_label": "主板",
+                "sector": "测试C",
+                "qty": 1000,
+                "cost": 30.0,
+                "last": 19.8,
+                "preclose": 20.0,
+                "ma10": 21.0,
+                "ma20": 22.0,
+                "high20": 24.0,
+                "low20": 19.5,
+                "low20_prior": 19.5,
+                "stop_2atr": 17.5,
+                "hard_stop": 19.5,
+                "hard_stop_source": "20日低",
+                "regime": "legacy_deep",
+                "rsi14": 24.0,
+                "defer_hard_stop": 18.0,
+            },
+        ],
+        "watchlist": [
+            {
+                "code": "300033",
+                "name": "测试买点股",
+                "board": "chinext",
+                "board_label": "创业板",
+                "sector": "测试D",
+                "last": 31.0,
+                "preclose": 30.5,
+                "ma20": 30.0,
+                "ma60": 28.0,
+                "sizing_qty": 300,
+                "sizing_decision": "APPROVED",
+            }
+        ],
+        "next_day_plan": {
+            "actions": [
+                {"code": "600031", "side": "hold", "priority": 3, "action": "持有", "suggested_qty": 0},
+                {"code": "688031", "side": "sell", "priority": 1, "action": "立即清仓", "suggested_qty": 400},
+                {"code": "600032", "side": "sell", "priority": 2, "action": "超卖暂缓", "suggested_qty": 500},
+                {"code": "300033", "side": "buy", "priority": 2, "action": "条件买入", "suggested_qty": 300},
+            ]
+        },
+    }
 
+    # 1. 早盘 09:35：主板轻破降级 watch；科创板 -11% 崩盘保持 critical
+    quotes_open = {
+        "600031": {"price": 19.6, "preclose": 20.0, "chg_pct": -0.02},
+        "688031": {"price": 44.5, "preclose": 50.0, "chg_pct": -0.11},
+        "600032": {"price": 19.8, "preclose": 20.0, "chg_pct": -0.01},
+        "300033": {"price": 30.8, "preclose": 30.5, "chg_pct": 0.01},
+    }
+    res_open = monitor.evaluate_intraday_alerts(rep, quotes_open, [], {}, mon_cfg, now_dt=datetime(2026, 12, 24, 9, 35, tzinfo=tz))
+    open_hits = {(a["code"], a["rule"]): a for a in res_open["alerts"]}
+    assert open_hits[("600031", "stop_breach")]["level"] == "watch"
+    assert open_hits[("688031", "stop_breach")]["level"] == "critical"
 
+    # 2. 盘中 10:20：深套超卖无利空降级 watch；叠加利空公告则取消暂缓恢复 critical；跌破 defer_hard_stop 亦恢复 critical
+    quotes_mid = {
+        "600031": {"price": 20.1, "preclose": 20.0, "chg_pct": 0.005},
+        "688031": {"price": 49.0, "preclose": 50.0, "chg_pct": -0.02},
+        "600032": {"price": 19.4, "preclose": 20.0, "chg_pct": -0.03},
+        "300033": {"price": 30.8, "preclose": 30.5, "chg_pct": 0.01},
+    }
+    res_os = monitor.evaluate_intraday_alerts(rep, quotes_mid, [], {}, mon_cfg, now_dt=datetime(2026, 12, 24, 10, 20, tzinfo=tz))
+    os_hits = {(a["code"], a["rule"]): a for a in res_os["alerts"]}
+    assert os_hits[("600032", "stop_breach")]["level"] == "watch"
 
+    bearish_news = [{"id": "n1", "code": "600032", "sentiment": "bearish", "title": "业绩预减公告", "source": "公告"}]
+    res_news = monitor.evaluate_intraday_alerts(rep, quotes_mid, bearish_news, {}, mon_cfg, now_dt=datetime(2026, 12, 24, 10, 20, tzinfo=tz))
+    news_hits = {(a["code"], a["rule"]): a for a in res_news["alerts"]}
+    assert news_hits[("600032", "stop_breach")]["level"] == "critical"
+    assert "利空" in news_hits[("600032", "stop_breach")]["headline"]
+
+    quotes_defer_brk = {**quotes_mid, "600032": {"price": 17.8, "preclose": 20.0, "chg_pct": -0.11}}
+    res_db = monitor.evaluate_intraday_alerts(rep, quotes_defer_brk, [], {}, mon_cfg, now_dt=datetime(2026, 12, 24, 10, 20, tzinfo=tz))
+    assert {(a["code"], a["rule"]): a for a in res_db["alerts"]}[("600032", "stop_breach")]["level"] == "critical"
+
+    # 3. 尾盘 14:45：确认卖出、触及 2R 减半止盈、确认买入
+    quotes_close = {
+        "600031": {"price": 21.2, "preclose": 20.0, "chg_pct": 0.06},
+        "688031": {"price": 47.5, "preclose": 50.0, "chg_pct": -0.05},
+        "600032": {"price": 19.8, "preclose": 20.0, "chg_pct": -0.01},
+        "300033": {"price": 31.2, "preclose": 30.5, "chg_pct": 0.023},
+    }
+    res_close = monitor.evaluate_intraday_alerts(rep, quotes_close, [], {}, mon_cfg, now_dt=datetime(2026, 12, 24, 14, 45, tzinfo=tz))
+    close_hits = {(a["code"], a["rule"]): a for a in res_close["alerts"]}
+    assert close_hits[("600031", "tp1_reached")]["level"] == "action"
+    assert close_hits[("688031", "close_confirm_exit")]["level"] == "action"
+    assert close_hits[("300033", "close_confirm_buy")]["level"] == "action"

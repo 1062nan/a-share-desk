@@ -242,15 +242,21 @@ class DeskHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def _upgrade_report_plan(self, rep: dict[str, Any]) -> dict[str, Any]:
-        if isinstance(rep, dict) and "account" in rep and "holdings" in rep and not (rep.get("next_day_plan") or {}).get("headline"):
-            upgraded = dict(rep)
-            for_date = str(upgraded.get("next_trade_date") or (upgraded.get("next_day_plan") or {}).get("for_date") or "")
-            upgraded["next_day_plan"] = personal.build_next_day_plan(
-                upgraded,
-                personal.parse_limits(upgraded.get("limits")),
-                for_date,
-            )
-            return upgraded
+        if isinstance(rep, dict) and "account" in rep and "holdings" in rep:
+            needs_upgrade = not (rep.get("next_day_plan") or {}).get("headline")
+            if not needs_upgrade:
+                hlist = rep.get("holdings") or []
+                if any(isinstance(h, dict) and "hard_stop" not in h for h in hlist):
+                    needs_upgrade = True
+            if needs_upgrade:
+                upgraded = dict(rep)
+                for_date = str(upgraded.get("next_trade_date") or (upgraded.get("next_day_plan") or {}).get("for_date") or "")
+                upgraded["next_day_plan"] = personal.build_next_day_plan(
+                    upgraded,
+                    personal.parse_limits(upgraded.get("limits")),
+                    for_date,
+                )
+                return upgraded
         return rep
 
     def _serve_personal_dashboard(self) -> bool:

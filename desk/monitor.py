@@ -571,6 +571,10 @@ def evaluate_intraday_alerts(
             direction="down",
         )
 
+    hm = dt.hour * 100 + dt.minute
+    is_open_noise = 930 <= hm <= 945
+    is_close_confirm = 1430 <= hm <= 1500
+
     holdings_snapshot: list[dict[str, Any]] = []
     for h in holdings:
         c = h["code"]
@@ -582,26 +586,45 @@ def evaluate_intraday_alerts(
         )
         qty = int(h.get("qty") or 0)
         stop_2atr = float(h.get("stop_2atr") or 0.0)
-        low20 = float(h.get("low20") or 0.0)
+        low20 = float(h.get("low20_prior") or h.get("low20") or 0.0)
         high20 = float(h.get("high20") or 0.0)
+        ma10 = float(h.get("ma10") or 0.0)
         ma20 = float(h.get("ma20") or 0.0)
+        cost = float(h.get("cost") or 0.0)
         board = str(h.get("board") or ashare.board(c))
+        regime = str(h.get("regime") or ("legacy_deep" if (float(h.get("pnl_pct") or 0.0) <= -0.20 or float(h.get("dd120") or 0.0) <= -0.30) else "trend"))
+        rsi14 = float(h.get("rsi14") if h.get("rsi14") is not None else 50.0)
+        defer_hard_stop = float(h["defer_hard_stop"]) if h.get("defer_hard_stop") else 0.0
+        tp1_done = bool(h.get("tp1_done", False))
+        tp1_price = float(h.get("tp1_price") or 0.0)
         plan = plan_by_code.get(c) or {}
         is_exit = plan.get("side") == "sell"
         prev_px = float(prev_prices.get(c) or 0.0)
         next_prices[c] = round(px, 3)
 
-        stop_ref = max(stop_2atr, low20) if (stop_2atr > 0 and low20 > 0) else (stop_2atr or low20)
+        if h.get("hard_stop") and float(h["hard_stop"]) > 0:
+            stop_ref = float(h["hard_stop"])
+            stop_src = str(h.get("hard_stop_source") or "锚定防线")
+        elif regime == "legacy_deep" and low20 > 0:
+            stop_ref = low20
+            stop_src = "20日低"
+        else:
+            stop_ref = max(stop_2atr, low20) if (stop_2atr > 0 and low20 > 0) else (stop_2atr or low20)
+            stop_src = "20日低" if (low20 > 0 and low20 >= stop_2atr) else "2×ATR"
+
         dist_stop = round(px / stop_ref - 1.0, 4) if (stop_ref > 0 and px > 0) else None
         holdings_snapshot.append({
             "code": c,
             "name": h["name"],
             "board_label": h.get("board_label") or ashare.board_label(c),
             "sector": h.get("sector") or "",
+            "regime": regime,
+            "rsi14": round(rsi14, 1),
             "price": round(px, 2),
             "preclose": round(pre, 2),
             "chg_pct": round(chg_pct, 4),
             "mv": float(h.get("mv") or round(px * qty, 2)),
+            "hard_stop": round(stop_ref, 2),
             "stop_2atr": stop_2atr,
             "low20": low20,
             "dist_stop_pct": dist_stop,
@@ -611,29 +634,84 @@ def evaluate_intraday_alerts(
             "suggested_qty": int(plan.get("suggested_qty") or 0),
         })
 
-        # 2. 跌破硬止损 / 20日低
+        stock_news = news_by_code.get(c, [])
+        has_bearish_news = any(n.get("sentiment") == "bearish" for n in stock_news)
+        crash_line = -0.10 if board in ("chinext", "star") else -0.06
+        is_crash = (chg_pct <= crash_line) or (prev_px > 0 and px > 0 and (px / prev_px - 1.0) <= -0.04)
+        oversold_deferred = bool(
+            regime == "legacy_deep"
+            and rsi14 < 30.0
+            and not has_bearish_news
+            and (defer_hard_stop <= 0 or px > defer_hard_stop)
+            and not is_crash
+        )
+
+        # 2. 跌破锚定硬防线（区分：超卖暂缓、早盘 09:30-09:45 防针尖、正式破位/利空取消保护）
         breach_lvl = stop_ref
         if px > 0 and breach_lvl > 0 and px <= breach_lvl:
             sq = int(plan.get("suggested_qty") or 0)
             if sq <= 0:
                 from desk import personal as _personal
-                sq, _ = _personal.valid_sell_qty(c, qty, 0.5)
+                sq, _ = _personal.valid_sell_qty(c, qty, 1.0 if regime == "trend" else 0.5)
+            if oversold_deferred:
+                _emit(
+                    code=c,
+                    rule="stop_breach",
+                    level="watch",
+                    name=h["name"],
+                    price=px,
+                    chg_pct=chg_pct,
+                    headline=f"深跌超卖触防线 {breach_lvl:.2f}（RSI={rsi14:.1f}<30，暂缓市价割）",
+                    guidance=f"先观察 MA10({ma10:.2f}) 反抽卖窗；若跌破硬底 {defer_hard_stop:.2f} 或出利空立即止损。" if defer_hard_stop > 0 else f"先观察 MA10({ma10:.2f}) 反抽卖窗，严禁情绪化补仓；若出利空立即止损。",
+                    direction="down",
+                )
+            elif is_open_noise and not is_crash and not has_bearish_news:
+                _emit(
+                    code=c,
+                    rule="stop_breach",
+                    level="watch",
+                    name=h["name"],
+                    price=px,
+                    chg_pct=chg_pct,
+                    headline=f"早盘试探防线 {breach_lvl:.2f}（防针尖观察中）",
+                    guidance="09:30–09:45 波动剧烈，先观察是否收脚；若 09:45 后仍压在防线下方或放量急跌再执行止损。",
+                    direction="down",
+                )
+            else:
+                cancel_note = "（利空公告已取消超卖暂缓保护）" if (has_bearish_news and rsi14 < 30.0) else ""
+                _emit(
+                    code=c,
+                    rule="stop_breach",
+                    level="critical",
+                    name=h["name"],
+                    price=px,
+                    chg_pct=chg_pct,
+                    headline=f"跌破{stop_src} {breach_lvl:.2f}{cancel_note}",
+                    guidance=f"现价 {px:.2f} 已穿破锚定防线 {breach_lvl:.2f}（{stop_src}），按纪律卖出 {sq:,} 股，绝不扛单。",
+                    direction="down",
+                )
+
+        # 2b. 趋势仓触及 2R 减半止盈
+        if regime == "trend" and not tp1_done and tp1_price > 0 and px >= tp1_price:
+            from desk import personal as _personal
+            half_q, _ = _personal.valid_sell_qty(c, qty, 0.5)
+            be_px = round(cost * 1.005, 2) if cost > 0 else 0.0
             _emit(
                 code=c,
-                rule="stop_breach",
-                level="critical",
+                rule="tp1_reached",
+                level="action",
                 name=h["name"],
                 price=px,
                 chg_pct=chg_pct,
-                headline=f"跌破防线 {breach_lvl:.2f}",
-                guidance=f"现价 {px:.2f} 已穿破硬止损/20日低（2×ATR={stop_2atr:.2f} / 20日低={low20:.2f}），按纪律减仓/止损 {sq:,} 股，绝不扛单。",
-                direction="down",
+                headline=f"触及 2R 止盈位 {tp1_price:.2f}",
+                guidance=f"先卖出 {half_q:,} 股落袋，并将余仓条件止损上移至保本线 {be_px:.2f}。",
+                direction="up",
             )
 
-        # 3. 盘中急跌
+        # 3. 盘中急跌 / 崩盘警报
         eff_drop = drop_base * 1.5 if board in ("chinext", "star") else drop_base
         rapid_drop = (prev_px > 0 and px > 0 and (px / prev_px - 1.0) <= -0.025)
-        if px > 0 and (chg_pct <= -eff_drop or rapid_drop):
+        if px > 0 and (chg_pct <= -eff_drop or rapid_drop or is_crash):
             _emit(
                 code=c,
                 rule="intraday_plunge",
@@ -641,13 +719,13 @@ def evaluate_intraday_alerts(
                 name=h["name"],
                 price=px,
                 chg_pct=chg_pct,
-                headline=f"盘中急跌 {chg_pct:+.2%}",
-                guidance=f"严禁情绪化补仓摊薄成本；紧盯硬止损 {stop_2atr:.2f} / 20日低 {low20:.2f}，若反抽无力优先降仓。",
+                headline=f"盘中{'崩盘急跌' if is_crash else '急跌'} {chg_pct:+.2%}",
+                guidance=f"严禁情绪化补仓摊薄成本；紧盯锚定防线 {breach_lvl:.2f}（{stop_src}），若反抽无力优先降仓。",
                 direction="down",
             )
 
         # 4 & 9. 个股新公告 / 利空 / 利好新闻
-        for n in news_by_code.get(c, []):
+        for n in stock_news:
             sent = n.get("sentiment")
             if sent == "bearish":
                 _emit(
@@ -658,7 +736,7 @@ def evaluate_intraday_alerts(
                     price=px,
                     chg_pct=chg_pct,
                     headline=f"利空/风险消息：{n['title'][:36]}",
-                    guidance=f"核实{n['source']}消息影响；若资金抛压放大并破 {stop_2atr:.2f}，按计划果断减仓。",
+                    guidance=f"核实{n['source']}消息影响；若资金抛压放大并破 {breach_lvl:.2f}，按计划果断减仓。",
                     direction="down",
                 )
             elif n.get("kind") == "announcement" or sent == "bullish":
@@ -702,9 +780,27 @@ def evaluate_intraday_alerts(
                     price=px,
                     chg_pct=chg_pct,
                     headline=f"跌破 MA20（{ma20:.2f}）",
-                    guidance=f"若 14:45 前无法收回 {ma20:.2f} 上方，按计划减半保护；止损参考 {stop_2atr:.2f}。",
+                    guidance=f"若 14:45 前无法收回 {ma20:.2f} 上方，按计划减半保护；锚定防线 {breach_lvl:.2f}。",
                     direction="down",
                 )
+
+        # 6b. 尾盘 14:30-15:00 收盘确认卖出
+        if is_close_confirm and px > 0 and breach_lvl > 0 and px <= breach_lvl and not oversold_deferred:
+            sq = int(plan.get("suggested_qty") or 0)
+            if sq <= 0:
+                from desk import personal as _personal
+                sq, _ = _personal.valid_sell_qty(c, qty, 1.0 if regime == "trend" else 0.5)
+            _emit(
+                code=c,
+                rule="close_confirm_exit",
+                level="action",
+                name=h["name"],
+                price=px,
+                chg_pct=chg_pct,
+                headline=f"尾盘确认破位 {breach_lvl:.2f}（{stop_src}）",
+                guidance=f"14:45 尾盘确认破位，按计划在 14:45–14:55 执行卖出 {sq:,} 股。",
+                direction="down",
+            )
 
         # 7. 盘中强势 / 突破 20 日高点
         eff_surge = surge_base * 1.5 if board in ("chinext", "star") else surge_base
@@ -717,7 +813,7 @@ def evaluate_intraday_alerts(
                 price=px,
                 chg_pct=chg_pct,
                 headline="盘中走强 / 逼近20日高",
-                guidance=f"可上移移动防线至 {stop_2atr:.2f}（MA20={ma20:.2f}）；若冲高放量滞涨，可小幅减仓落袋。",
+                guidance=f"可上移锚定防线至 {breach_lvl:.2f}（MA20={ma20:.2f}）；若冲高放量滞涨，可小幅减仓落袋。",
                 direction="up",
             )
 
@@ -744,6 +840,20 @@ def evaluate_intraday_alerts(
             "ma60": ma60,
             "sizing_decision": w.get("sizing_decision"),
         })
+
+        w_plan = plan_by_code.get(c) or {}
+        if is_close_confirm and w_plan.get("side") == "buy" and ma20 > 0 and px > ma20:
+            _emit(
+                code=c,
+                rule="close_confirm_buy",
+                level="action",
+                name=w["name"],
+                price=px,
+                chg_pct=chg_pct,
+                headline=f"尾盘确认站稳 MA20（建议买 ≤{int(w_plan.get('suggested_qty') or 0):,} 股）",
+                guidance=f"14:45 尾盘确认站稳 MA20({ma20:.2f})，可按风控核准股数挂单买入，成交即设止损。",
+                direction="up",
+            )
 
         eff_surge = surge_base * 1.5 if board in ("chinext", "star") else surge_base
         if px > 0 and ma20 > 0 and ma60 > 0 and px > ma20 and px > ma60 and chg_pct >= eff_surge:
