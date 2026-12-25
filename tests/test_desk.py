@@ -2326,3 +2326,255 @@ def test_new_buy_not_blocked_by_target_max_positions(tmp_path):
     up_act = next(a for a in upgraded["next_day_plan"]["actions"] if a["code"] == "600045")
     assert up_act["exec_type"] == "buy_conditional" and up_act["suggested_qty"] > 0
 
+
+def test_fundamental_scorer_redlines_financial_sector_and_growth_tech():
+    from datetime import date
+    from desk import fundamentals as fund
+
+    ref = date(2026, 12, 25)
+
+    # 1) 高成长科技龙头（估值虽 > 120 但在高营收增长+远期合理 PE 下仍可评 strong）
+    tech_raw = {
+        "valuation": {"pe_ttm": 135.0, "pb": 7.5, "circ_mv_yi": 1500.0},
+        "financials": {
+            "latest": {"report_date": "2026-09-30", "report_type": "三季报", "rev_yoy": 38.0, "deduct_np": 5e9, "deduct_np_yoy": 65.0, "roe": 15.0, "gross_margin": 42.0, "debt_ratio": 32.0, "ocf_ps": 3.5, "eps": 2.1},
+            "prev": {"report_date": "2026-06-30", "report_type": "中报", "rev_yoy": 28.0, "deduct_np": 3e9, "deduct_np_yoy": 40.0},
+            "rev_accel": 10.0,
+        },
+        "profile": {"em_industry": "电子设备-半导体-集成电路"},
+        "forecast": {"report_date": "2026-12-31", "notice_date": "2026-12-10", "predict_type": "预增", "amp_low": 40.0, "amp_high": 60.0},
+        "unlocks": {"upcoming": [], "urgent_unlock": None},
+        "broker_reports": {"report_count_90d": 6, "buy_count": 5, "buy_ratio": 0.833, "forward_pe_next": 32.0, "implied_eps_growth": 0.35, "latest_reports": []},
+        "announcements": [{"date": "2026-12-20", "title": "签署重大合同公告", "level": "bullish"}],
+        "matched_industry_reports": 2,
+        "matched_policy_flashes": 3,
+    }
+    ev_tech = fund.evaluate_stock_fundamental(tech_raw, name="测试科技龙头", sector="半导体", ref_date=ref)
+    assert ev_tech["thesis_status"] == "strong"
+    assert ev_tech["fund_score"] >= 72
+    assert ev_tech["is_financial"] is False
+
+    # 2) 银行高负债率不应误判为偿债红线破损
+    bank_raw = {
+        "valuation": {"pe_ttm": 6.5, "pb": 0.65},
+        "financials": {
+            "latest": {"report_date": "2026-09-30", "report_type": "三季报", "rev_yoy": 2.5, "deduct_np": 3e10, "deduct_np_yoy": 3.0, "roe": 9.5, "gross_margin": None, "debt_ratio": 91.5, "ocf_ps": 12.0, "eps": 1.8},
+            "prev": {"report_date": "2026-06-30", "report_type": "中报", "rev_yoy": 1.8, "deduct_np": 2e10, "deduct_np_yoy": 2.5},
+            "rev_accel": 0.7,
+        },
+        "profile": {"em_industry": "金融-银行"},
+        "broker_reports": {"report_count_90d": 4, "buy_count": 4, "buy_ratio": 1.0, "forward_pe_next": 6.0},
+        "announcements": [],
+    }
+    ev_bank = fund.evaluate_stock_fundamental(bank_raw, name="测试银行", sector="银行", ref_date=ref)
+    assert ev_bank["is_financial"] is True
+    assert ev_bank["red_flags"] == []
+    assert ev_bank["thesis_status"] in ("intact", "strong")
+
+    # 3) 立案/违约公告强制 broken，且 AI 权限护栏绝不能洗白 broken
+    bad_raw = {
+        **tech_raw,
+        "announcements": [{"date": "2026-12-22", "title": "关于收到证监会立案告知书的公告", "level": "severe_redline"}],
+    }
+    ev_bad = fund.evaluate_stock_fundamental(bad_raw, name="测试雷股", sector="半导体", ref_date=ref)
+    assert ev_bad["thesis_status"] == "broken"
+    assert any("立案" in x for x in ev_bad["red_flags"])
+    guarded = fund.apply_ai_synthesis_guard(ev_bad, {"ai_verdict": "强化", "one_line_thesis": "试图洗白", "evidence_refs": ["x"], "risks": []})
+    assert guarded["thesis_status"] == "broken"
+
+    # 4) AI 仅在带 evidence_refs + risks 时才可将非 broken 标的降级为 broken
+    no_ev = fund.apply_ai_synthesis_guard(ev_tech, {"ai_verdict": "证伪", "evidence_refs": [], "risks": ["空口猜测"]})
+    assert no_ev["thesis_status"] == "strong"
+    with_ev = fund.apply_ai_synthesis_guard(ev_tech, {"ai_verdict": "证伪", "evidence_refs": ["2026-12-20 公告"], "risks": ["核心客户终止合作"]})
+    assert with_ev["thesis_status"] == "broken"
+
+    # 5) 无任何数据时返回 unverified，不误触发
+    ev_empty = fund.evaluate_stock_fundamental({}, name="测试空股", sector="自选", ref_date=ref)
+    assert ev_empty["thesis_status"] == "unverified" and ev_empty["fund_score"] is None
+
+    # 6) 连续两期营收<-15%且扣非恶化 -> 硬红线 broken；ST 股票 -> broken
+    two_bad = {
+        "financials": {
+            "latest": {"report_date": "2026-09-30", "rev_yoy": -22.0, "deduct_np": -5e7, "deduct_np_yoy": -120.0},
+            "prev": {"report_date": "2026-06-30", "rev_yoy": -18.0, "deduct_np": -2e7, "deduct_np_yoy": -80.0},
+        },
+        "announcements": [],
+    }
+    assert fund.evaluate_stock_fundamental(two_bad, name="测试连亏", ref_date=ref)["thesis_status"] == "broken"
+    assert fund.evaluate_stock_fundamental(tech_raw, name="*ST测试", ref_date=ref)["thesis_status"] == "broken"
+
+
+def test_logic_x_price_matrix_core_protection_and_broken_exit_and_buy_gates(tmp_path):
+    from desk import personal
+
+    data_dir = tmp_path / "data"
+    daily_dir = data_dir / "daily"
+    for bc in ("000300", "000905", "399006", "000688"):
+        _write_synth_daily_csv(data_dir / f"bench_{bc}.csv", [3500.0 + i * 2.0 for i in range(130)], spread=0.005)
+
+    # 600051：核心长线股，近期跌破20日低但仍稳稳高于60日低 -> 核心仓守60日结构线，不按20日低洗出
+    closes_core = [95.0] * 90 + [108.0 + i * 0.2 for i in range(15)] + [110.0 - i * 0.2 for i in range(24)] + [103.0]
+    _write_synth_daily_csv(daily_dir / "600051.csv", closes_core[-130:], spread=0.005)
+    # 600052：深套超卖但基本面 broken -> 取消超卖暂缓保护，强制立即全清
+    closes_brk = [50.0 - i * 0.25 for i in range(130)]
+    _write_synth_daily_csv(daily_dir / "600052.csv", closes_brk, spread=0.01)
+    # 600053：趋势走强自选但基本面 broken -> 排雷拦截暂不买
+    closes_up = [20.0 + i * 0.06 for i in range(130)]
+    _write_synth_daily_csv(daily_dir / "600053.csv", closes_up, spread=0.01)
+    # 600054：趋势走强自选但 15 天后大额限售解禁 -> 解禁窗口拦截暂不买
+    _write_synth_daily_csv(daily_dir / "600054.csv", closes_up, spread=0.01)
+    # 600055：趋势走强自选 + 逻辑强劲 -> 条件买入放行
+    _write_synth_daily_csv(daily_dir / "600055.csv", closes_up, spread=0.01)
+
+    fund_snap = {
+        "updated_at": "2026-12-25T15:35:00+08:00",
+        "macro_policy_summary": "测试政策支持半导体与高端制造",
+        "ai_used": False,
+        "stocks": {
+            "600051": {"thesis_status": "strong", "thesis_label": "🟢 逻辑强劲", "fund_score": 82, "rev_yoy": 35.0, "pe_ttm": 28.0, "red_flags": [], "watch_flags": [], "positives": ["高增长"]},
+            "600052": {"thesis_status": "broken", "thesis_label": "🔴 逻辑破损/排雷", "fund_score": 25, "red_flags": ["立案调查"], "watch_flags": []},
+            "600053": {"thesis_status": "broken", "thesis_label": "🔴 逻辑破损/排雷", "fund_score": 20, "red_flags": ["业绩预告首亏"], "watch_flags": []},
+            "600054": {"thesis_status": "intact", "thesis_label": "🔵 逻辑完好", "fund_score": 60, "urgent_unlock": {"free_date": "2027-01-10", "days_left": 16, "total_ratio": 0.12, "free_ratio": 0.25}, "red_flags": [], "watch_flags": ["解禁"]},
+            "600055": {"thesis_status": "strong", "thesis_label": "🟢 逻辑强劲", "fund_score": 85, "rev_yoy": 40.0, "pe_ttm": 25.0, "red_flags": [], "watch_flags": [], "positives": ["高景气"]},
+        },
+    }
+
+    cfg = {
+        "cash": 200000.0,
+        "limits": {"max_further_drawdown": 0.15, "target_max_positions": 3, "max_per_sector": 1},
+        "holdings": [
+            {"code": "600051", "name": "测试核心股", "sector": "板块A", "qty": 500, "cost": 100.0, "tier": "auto"},
+            {"code": "600052", "name": "测试破损旧仓", "sector": "板块B", "qty": 1000, "cost": 45.0, "tier": "core"},
+        ],
+        "watchlist": [
+            {"code": "600053", "name": "测试排雷自选", "sector": "板块C"},
+            {"code": "600054", "name": "测试解禁自选", "sector": "板块D"},
+            {"code": "600055", "name": "测试优质自选", "sector": "板块E"},
+        ],
+    }
+
+    rep = personal.analyze_personal(cfg, data_dir=data_dir, live=False, fundamentals=fund_snap)
+    h_by = {h["code"]: h for h in rep["holdings"]}
+    assert h_by["600051"]["effective_tier"] == "core"
+    assert h_by["600051"]["hard_stop_source"] in ("60日结构线", "核心初始止损", "核心吊灯4.5ATR")
+    assert h_by["600052"]["effective_tier"] == "broken_exit"
+
+    a_by = {a["code"]: a for a in rep["next_day_plan"]["actions"]}
+    assert a_by["600051"]["exec_type"] == "hold"
+    assert "60日结构线" in a_by["600051"]["action"]
+    assert a_by["600052"]["exec_type"] == "sell_now" and a_by["600052"]["suggested_qty"] == 1000
+    assert "逻辑破损" in a_by["600052"]["action"]
+    assert a_by["600053"]["exec_type"] == "watch" and "排雷" in a_by["600053"]["action"]
+    assert a_by["600054"]["exec_type"] == "watch" and "解禁" in a_by["600054"]["action"]
+    assert a_by["600055"]["exec_type"] == "buy_conditional" and "8道" in a_by["600055"]["reason"]
+
+
+def test_fundamentals_cache_html_wecom_monitor_and_api_endpoint(tmp_path, monkeypatch):
+    import json
+    import threading
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    import requests
+    from desk import fundamentals as fund, monitor, notify, personal, serve
+
+    data_dir = tmp_path / "data"
+    daily_dir = data_dir / "daily"
+    state_dir = tmp_path / "state"
+    rep_dir = tmp_path / "reports"
+    state_dir.mkdir(parents=True)
+    rep_dir.mkdir(parents=True)
+    for bc in ("000300", "000905", "399006", "000688"):
+        _write_synth_daily_csv(data_dir / f"bench_{bc}.csv", [3500.0 + i * 2.0 for i in range(130)], spread=0.005)
+    pd.DataFrame({"trade_date": [d.strftime("%Y-%m-%d") for d in pd.bdate_range(start="2026-06-01", periods=140)]}).to_csv(data_dir / "trade_cal.csv", index=False)
+    _write_synth_daily_csv(daily_dir / "600061.csv", [30.0 - i * 0.08 for i in range(130)], spread=0.01)
+
+    fake_snap = {
+        "updated_at": "2026-12-25T15:35:00+08:00",
+        "as_of_date": "2026-12-25",
+        "ai_used": False,
+        "ai_model": "",
+        "macro_policy_summary": "测试政策支持高端制造",
+        "industry_reports": [{"title": "测试行业深度<script>", "url": "https://data.eastmoney.com/report/zw_industry.jshtml?infocode=TEST", "date": "2026-12-25", "industry": "半导体", "org": "测试券商"}],
+        "policy_flashes": [{"title": "测试政策快讯", "time": "2026-12-25 10:00:00"}],
+        "stocks": {
+            "600061": {
+                "code": "600061", "name": "测试监控股", "sector": "板块X",
+                "thesis_status": "broken", "thesis_label": "🔴 逻辑破损/排雷", "fund_score": 22,
+                "pe_ttm": 88.0, "pb": 5.1, "rev_yoy": -20.0, "deduct_np_yoy": -90.0,
+                "red_flags": ["立案调查"], "watch_flags": [], "positives": [],
+                "urgent_unlock": {"free_date": "2027-01-05", "days_left": 11, "total_ratio": 0.1, "free_ratio": 0.2},
+            }
+        },
+        "broken_codes": ["600061"],
+    }
+
+    def _fake_refresh(cfg, state_dir, api_key="", use_ai=True, **kw):
+        (Path(state_dir) / fund.CACHE_FILENAME).write_text(
+            json.dumps(fake_snap, ensure_ascii=False), encoding="utf-8"
+        )
+        return fake_snap
+
+    monkeypatch.setattr(fund, "refresh_fundamentals_cache", _fake_refresh)
+    cfg = {
+        "cash": 100000.0,
+        "limits": {"max_further_drawdown": 0.15, "target_max_positions": 3},
+        "holdings": [{"code": "600061", "name": "测试监控股", "sector": "板块X", "qty": 1000, "cost": 30.0, "tier": "core", "thesis_note": "初始逻辑"}],
+        "watchlist": [],
+    }
+    saved = personal.save_and_rebuild_personal(
+        cfg, state_dir=state_dir, data_dir=data_dir, reports_dir=rep_dir,
+        live=False, refresh_history=False, send_notify=False,
+    )
+    assert saved["config"]["holdings"][0]["tier"] == "core"
+    assert saved["config"]["holdings"][0]["thesis_note"] == "初始逻辑"
+
+    # 启动本地服务验证 POST /api/personal/refresh-fundamentals + HTML 转义 + 企微卡片 + 监控取消暂缓
+    srv = serve.create_server(host="127.0.0.1", port=0, reports_dir=rep_dir, state_dir=state_dir, data_dir=data_dir, live=False, write_enabled=True, access_password="")
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        r = requests.post(f"http://127.0.0.1:{port}/api/personal/refresh-fundamentals", json={"use_ai": False}, timeout=5)
+        assert r.status_code == 200
+        body = r.json()
+        assert body["ok"] is True and body["broken_count"] == 1
+        page = requests.get(f"http://127.0.0.1:{port}/my", timeout=5)
+        assert page.status_code == 200
+        assert "政策 · 产业趋势 · 公司基本面体检与排雷" in page.text
+        assert "基本面/合规排雷警报" in page.text
+        assert "测试行业深度<script>" not in page.text and "测试行业深度&lt;script&gt;" in page.text
+        assert "🧠 刷新基本面/政策" in page.text
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+    rep_loaded = json.loads((rep_dir / "my_desk.json").read_text(encoding="utf-8"))
+    chunks = notify.format_wecom_markdown(rep_loaded, max_bytes=3900)
+    joined = "\n".join(chunks)
+    assert "基本面与政策速览" in joined and "排雷红线" in joined and "临近解禁" in joined
+    for ch in chunks:
+        assert len(ch.encode("utf-8")) <= 3900
+        assert "|---" not in ch
+
+    # monitor：即使 RSI<30 且处于 09:35 早盘噪音窗，只要 thesis_status=='broken' 必须维持 critical
+    tz = ZoneInfo("Asia/Shanghai")
+    mon_cfg = monitor.parse_monitor_config({"enabled": True, "interval_minutes": 15, "cooldown_minutes": 60})
+    m_rep = {
+        "account": {"equity": 120000.0, "equity_floor": 100000.0, "floor_breached": False},
+        "holdings": [{
+            **rep_loaded["holdings"][0],
+            "regime": "legacy_deep", "rsi14": 22.0, "thesis_status": "broken", "hard_stop": 21.0, "hard_stop_source": "20日低",
+        }],
+        "watchlist": [],
+        "next_day_plan": {"actions": []},
+    }
+    mres = monitor.evaluate_intraday_alerts(
+        m_rep,
+        {"600061": {"price": 20.5, "preclose": 21.2, "chg_pct": -0.033}},
+        [], {}, mon_cfg, now_dt=datetime(2026, 12, 25, 9, 35, tzinfo=tz),
+    )
+    sb = next(a for a in mres["alerts"] if a["rule"] == "stop_breach")
+    assert sb["level"] == "critical" and "排雷" in sb["headline"]
+
+

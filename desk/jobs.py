@@ -493,6 +493,8 @@ def personal_daily(
         reset_baseline=False,
         live=live,
         send_notify=send_notify,
+        refresh_fundamentals=bool(live),
+        force_fundamentals=bool(refresh_history),
     )
     rep = saved["report"]
     acc = rep.get("account") or {}

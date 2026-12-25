@@ -176,6 +176,13 @@ def format_wecom_markdown(rep: dict[str, Any], max_bytes: int = WECOM_MAX_BYTES)
     if idx_parts:
         lines.append(f"> 📊 {' ｜ '.join(idx_parts)}")
 
+    def _fund_badge(code: str) -> str:
+        it = holdings_by_code.get(code) or next((w for w in (rep.get("watchlist") or []) if w.get("code") == code), {})
+        if not it or not it.get("thesis_status") or it.get("thesis_status") == "unverified":
+            return ""
+        sc = f" {it['fund_score']}分" if it.get("fund_score") is not None else ""
+        return f"｜{it.get('thesis_label')}{sc}"
+
     if sell_now:
         lines.append("")
         lines.append(
@@ -191,7 +198,7 @@ def format_wecom_markdown(rep: dict[str, Any], max_bytes: int = WECOM_MAX_BYTES)
             lines.append(
                 f"🔴 **{a['name']}（{a['code']}）** — <font color=\"warning\">**立即卖出 {sell_qty:,} 股{kind_lbl}**</font>"
             )
-            lines.append(f"> {_px_meta(a)}")
+            lines.append(f"> {_px_meta(a)}{_fund_badge(a['code'])}")
             lines.append(f"> 👉 **怎么做**：<font color=\"warning\">{do_now}</font>")
             lines.append(f"> 📌 原因：{a.get('reason', '')}（{a.get('lot_note', '')}）")
 
@@ -208,7 +215,7 @@ def format_wecom_markdown(rep: dict[str, Any], max_bytes: int = WECOM_MAX_BYTES)
             lines.append(
                 f"🟠 **{a['name']}（{a['code']}）** — <font color=\"warning\">**条件卖出 {sell_qty:,} 股**</font>"
             )
-            lines.append(f"> {_px_meta(a)}")
+            lines.append(f"> {_px_meta(a)}{_fund_badge(a['code'])}")
             if upper_t or lower_s:
                 lines.append("> 👉 **现价先不市价卖**，券商 APP 设两头条件单：")
                 if upper_t:
@@ -224,7 +231,7 @@ def format_wecom_markdown(rep: dict[str, Any], max_bytes: int = WECOM_MAX_BYTES)
         lines.append(f"### 🟢 <font color=\"info\">条件买入（{len(buys)} 只）</font>")
         for a in buys:
             lines.append(
-                f"- <font color=\"info\">**{a['name']}（{a['code']}）**</font>：{a.get('do_now') or a.get('trigger_zone') or ''}"
+                f"- <font color=\"info\">**{a['name']}（{a['code']}）**</font>{_fund_badge(a['code'])}：{a.get('do_now') or a.get('trigger_zone') or ''}"
             )
 
     lines.append("")
@@ -243,7 +250,7 @@ def format_wecom_markdown(rep: dict[str, Any], max_bytes: int = WECOM_MAX_BYTES)
             px_s = f"`{h['last']:.2f}` " if h.get("last") is not None else ""
             qty_s = f"{h['qty']:,}股" if h.get("qty") else ""
             act = str(a.get("action") or "")
-            tag_s = "（冲高可减）" if "继续持有" in act else ("（守MA20）" if "MA20" in act else "（盯紧止损）")
+            tag_s = "（核心宽防线）" if "60日" in act else ("（冲高可减）" if "继续持有" in act else ("（守MA20）" if "MA20" in act else "（盯紧止损）"))
             lines.append(
                 f"- **{a['code']} {a['name']}** {px_s}{qty_s}｜不破 `{a['stop_line']}` 继续拿着{tag_s}"
             )
@@ -261,6 +268,22 @@ def format_wecom_markdown(rep: dict[str, Any], max_bytes: int = WECOM_MAX_BYTES)
                 lines.append(
                     f"- <font color=\"comment\">{a['code']} {a['name']}：{a.get('do_now') or a.get('action') or ''}</font>"
                 )
+
+    fund = rep.get("fundamentals")
+    if isinstance(fund, dict):
+        lines.append("")
+        lines.append("### 🏛️ 基本面与政策速览")
+        if fund.get("macro_policy_summary"):
+            lines.append(f"> {fund['macro_policy_summary'][:140]}")
+        if fund.get("broken_codes"):
+            lines.append(f"> <font color=\"warning\">⚠️ 排雷红线：{', '.join(fund['broken_codes'])}</font>")
+        urgent_ul = [
+            f"{x['name']}({x['urgent_unlock'].get('days_left')}天后解禁)"
+            for x in list(rep.get("holdings") or []) + list(rep.get("watchlist") or [])
+            if isinstance(x.get("urgent_unlock"), dict)
+        ]
+        if urgent_ul:
+            lines.append(f"> <font color=\"warning\">⏳ 临近解禁：{'、'.join(urgent_ul[:4])}</font>")
 
     lines.append("")
     lines.append(

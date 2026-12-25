@@ -636,23 +636,26 @@ def evaluate_intraday_alerts(
 
         stock_news = news_by_code.get(c, [])
         has_bearish_news = any(n.get("sentiment") == "bearish" for n in stock_news)
+        thesis_status = str(h.get("thesis_status") or "unverified")
+        thesis_broken = thesis_status == "broken"
         crash_line = -0.10 if board in ("chinext", "star") else -0.06
         is_crash = (chg_pct <= crash_line) or (prev_px > 0 and px > 0 and (px / prev_px - 1.0) <= -0.04)
         oversold_deferred = bool(
             regime == "legacy_deep"
             and rsi14 < 30.0
             and not has_bearish_news
+            and not thesis_broken
             and (defer_hard_stop <= 0 or px > defer_hard_stop)
             and not is_crash
         )
 
-        # 2. 跌破锚定硬防线（区分：超卖暂缓、早盘 09:30-09:45 防针尖、正式破位/利空取消保护）
+        # 2. 跌破锚定硬防线（区分：超卖暂缓、早盘 09:30-09:45 防针尖、正式破位/利空或排雷取消保护）
         breach_lvl = stop_ref
         if px > 0 and breach_lvl > 0 and px <= breach_lvl:
             sq = int(plan.get("suggested_qty") or 0)
             if sq <= 0:
                 from desk import personal as _personal
-                sq, _ = _personal.valid_sell_qty(c, qty, 1.0 if regime == "trend" else 0.5)
+                sq, _ = _personal.valid_sell_qty(c, qty, 1.0 if (regime == "trend" or thesis_broken) else 0.5)
             if oversold_deferred:
                 _emit(
                     code=c,
@@ -665,7 +668,7 @@ def evaluate_intraday_alerts(
                     guidance=f"先观察 MA10({ma10:.2f}) 反抽卖窗；若跌破硬底 {defer_hard_stop:.2f} 或出利空立即止损。" if defer_hard_stop > 0 else f"先观察 MA10({ma10:.2f}) 反抽卖窗，严禁情绪化补仓；若出利空立即止损。",
                     direction="down",
                 )
-            elif is_open_noise and not is_crash and not has_bearish_news:
+            elif is_open_noise and not is_crash and not has_bearish_news and not thesis_broken:
                 _emit(
                     code=c,
                     rule="stop_breach",
@@ -678,7 +681,11 @@ def evaluate_intraday_alerts(
                     direction="down",
                 )
             else:
-                cancel_note = "（利空公告已取消超卖暂缓保护）" if (has_bearish_news and rsi14 < 30.0) else ""
+                cancel_note = (
+                    "（基本面/合规排雷已取消暂缓）"
+                    if thesis_broken
+                    else ("（利空公告已取消超卖暂缓保护）" if (has_bearish_news and rsi14 < 30.0) else "")
+                )
                 _emit(
                     code=c,
                     rule="stop_breach",

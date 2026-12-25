@@ -728,6 +728,40 @@ class DeskHandler(SimpleHTTPRequestHandler):
                 self._send_json(out)
                 return
 
+            if path == "/api/personal/refresh-fundamentals":
+                cfg = self._load_existing_cfg()
+                if not cfg:
+                    raise ValueError("尚未保存任何个人持仓配置，请先上传截图或填写持仓。")
+                from desk import fundamentals as fund_mod
+                api_key = self.headers.get("X-Gemini-Api-Key") or str(body.get("api_key") or "")
+                use_ai = bool(body.get("use_ai", True))
+                with _WRITE_LOCK:
+                    snap = fund_mod.refresh_fundamentals_cache(
+                        cfg,
+                        state_dir=self.server.state_dir,
+                        api_key=api_key,
+                        use_ai=use_ai,
+                    )
+                    personal.save_and_rebuild_personal(
+                        cfg,
+                        state_dir=self.server.state_dir,
+                        data_dir=self.server.data_dir,
+                        reports_dir=self.server.reports_dir,
+                        refresh_history=False,
+                        reset_baseline=False,
+                        live=self.server.live,
+                        send_notify=False,
+                        refresh_fundamentals=False,
+                    )
+                self._send_json({
+                    "ok": True,
+                    "updated_at": snap.get("updated_at"),
+                    "ai_used": bool(snap.get("ai_used", False)),
+                    "stocks_count": len(snap.get("stocks") or {}),
+                    "broken_count": len(snap.get("broken_codes") or []),
+                })
+                return
+
             self.send_error(404)
         except ValueError as e:
             self._send_json({"ok": False, "error": str(e)}, status=400)

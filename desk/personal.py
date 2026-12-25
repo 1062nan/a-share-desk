@@ -202,10 +202,13 @@ def _load_stock_series(code: str, data_dir: Path, live_quote: dict[str, Any] | N
     ma20 = float(cl.tail(20).mean())
     ma60 = float(cl.tail(60).mean())
     low20 = float(lo.tail(20).min())
+    low60 = float(lo.tail(60).min())
     if has_live and csv_last_date < today_str:
         low20_prior = float(lo.tail(20).min())
+        low60_prior = float(lo.tail(60).min())
     else:
         low20_prior = float(lo.iloc[:-1].tail(20).min()) if len(lo) >= 2 else low20
+        low60_prior = float(lo.iloc[:-1].tail(60).min()) if len(lo) >= 2 else low60
     high20 = float(hi.tail(20).max())
     high120_adj = float(adj.tail(120).max()) if len(adj) else last * last_hfq
     dd120 = float((last * last_hfq) / high120_adj - 1.0) if high120_adj > 0 else 0.0
@@ -249,6 +252,8 @@ def _load_stock_series(code: str, data_dir: Path, live_quote: dict[str, Any] | N
         "vs_ma60_pct": round(last / ma60 - 1.0, 4) if ma60 > 0 else 0.0,
         "low20": round(low20, 2),
         "low20_prior": round(low20_prior, 2),
+        "low60": round(low60, 2),
+        "low60_prior": round(low60_prior, 2),
         "high20": round(high20, 2),
         "rsi14": rsi14,
         "dd120": round(dd120, 4),
@@ -359,18 +364,60 @@ def _bench_weak_map(data_dir: Path, indices: dict[str, Any]) -> dict[str, bool]:
     return out
 
 
+def _extract_fund_view(raw_f: dict[str, Any] | None, *, thesis_note: str = "", invalidation_note: str = "") -> dict[str, Any]:
+    f = raw_f if isinstance(raw_f, dict) else {}
+    return {
+        "thesis_status": str(f.get("thesis_status") or "unverified"),
+        "thesis_label": str(f.get("thesis_label") or "⚪ 待拉取"),
+        "fund_score": f.get("fund_score"),
+        "pe_ttm": f.get("pe_ttm"),
+        "pb": f.get("pb"),
+        "fwd_pe_next": f.get("fwd_pe_next"),
+        "rev_yoy": f.get("rev_yoy"),
+        "deduct_np_yoy": f.get("deduct_np_yoy"),
+        "gross_margin": f.get("gross_margin"),
+        "roe": f.get("roe"),
+        "debt_ratio": f.get("debt_ratio"),
+        "ocf_ps": f.get("ocf_ps"),
+        "report_period": str(f.get("report_period") or ""),
+        "red_flags": list(f.get("red_flags") or []),
+        "watch_flags": list(f.get("watch_flags") or []),
+        "positives": list(f.get("positives") or []),
+        "valuation_stretched": bool(f.get("valuation_stretched", False)),
+        "urgent_unlock": f.get("urgent_unlock"),
+        "one_line_thesis": str(f.get("one_line_thesis") or thesis_note or ""),
+        "invalidation_watch": str(f.get("invalidation_watch") or invalidation_note or ""),
+        "em_industry": str(f.get("em_industry") or ""),
+        "ai_verdict": str(f.get("ai_verdict") or ""),
+        "report_count_90d": int(f.get("report_count_90d") or 0),
+        "buy_ratio": float(f.get("buy_ratio") or 0.0),
+        "latest_reports": list(f.get("latest_reports") or []),
+        "latest_announcements": list(f.get("latest_announcements") or []),
+        "forecast": f.get("forecast"),
+    }
+
+
 def analyze_personal(
     cfg: dict[str, Any],
     data_dir: Path = DEFAULT_DATA,
     live: bool = True,
     _cached_quotes: tuple[dict[str, Any], dict[str, Any], bool] | None = None,
     live_quotes: dict[str, Any] | None = None,
+    *,
+    state_dir: Path | None = None,
+    fundamentals: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     limits = parse_limits(cfg.get("limits"))
     cash = float(cfg.get("cash", 0.0))
     raw_holdings = [dict(h) for h in cfg.get("holdings") or []]
     raw_watch = [dict(w) for w in cfg.get("watchlist") or []]
     all_codes = sorted({str(x["code"]).zfill(6) for x in raw_holdings + raw_watch})
+
+    fund_snap = fundamentals
+    if fund_snap is None and state_dir is not None:
+        from desk import fundamentals as fund_mod
+        fund_snap = fund_mod.load_cached_fundamentals(state_dir)
+    fund_stocks = (fund_snap.get("stocks") or {}) if isinstance(fund_snap, dict) else {}
 
     ext_quotes = live_quotes
     live_quotes = {}
@@ -421,11 +468,34 @@ def analyze_personal(
         pnl = round(mv - cost_val, 2)
         pnl_pct = round(s["last"] / cost - 1.0, 4) if cost > 0 else 0.0
 
+        fview = _extract_fund_view(
+            fund_stocks.get(code),
+            thesis_note=str(h.get("thesis_note") or "").strip(),
+            invalidation_note=str(h.get("invalidation_note") or "").strip(),
+        )
         raw_reg = str(h.get("regime") or "auto").strip().lower()
         if raw_reg in ("trend", "legacy_deep"):
             regime = raw_reg
         else:
             regime = "legacy_deep" if (pnl_pct <= -0.20 or s["dd120"] <= -0.30) else "trend"
+
+        raw_tier = str(h.get("tier") or "auto").strip().lower()
+        if raw_tier not in ("auto", "core", "swing"):
+            raw_tier = "auto"
+        f_status = fview["thesis_status"]
+        f_score = fview["fund_score"]
+        if f_status == "broken":
+            effective_tier = "broken_exit"
+        elif raw_tier == "core":
+            effective_tier = "core"
+        elif raw_tier == "swing":
+            effective_tier = "swing"
+        elif regime == "legacy_deep":
+            effective_tier = "legacy_deep"
+        elif f_status == "strong" and (f_score is not None and int(f_score) >= 72):
+            effective_tier = "core"
+        else:
+            effective_tier = "swing"
 
         prev_peak = float(h["peak_price"]) if h.get("peak_price") and float(h["peak_price"]) > 0 else 0.0
         peak_price = round(max(prev_peak, cost, s["last"]), 3)
@@ -438,6 +508,7 @@ def analyze_personal(
             else None
         )
         low20_p = float(s["low20_prior"])
+        low60_p = float(s["low60_prior"])
         init_stop = (
             round(float(h["initial_stop"]), 2)
             if h.get("initial_stop") and float(h["initial_stop"]) > 0
@@ -446,11 +517,29 @@ def analyze_personal(
         r_unit = max(cost - init_stop, s["atr20"], 0.01)
         tp1_price = round(cost + limits.partial_tp_r * r_unit, 2)
 
-        if regime == "trend":
+        if effective_tier == "core":
+            init_stop_core = (
+                round(float(h["initial_stop"]), 2)
+                if h.get("initial_stop") and float(h["initial_stop"]) > 0
+                else round(max(0.01, min(low60_p, cost - 3.0 * s["atr20"])), 2)
+            )
+            chand_active = peak_price >= cost + 2.0 * s["atr20"]
+            chandelier_stop = round(max(0.01, peak_price - 4.5 * s["atr20"]), 2) if chand_active else 0.0
+            be_floor = round(cost * 1.005, 2) if tp1_done else 0.0
+            candidates: list[tuple[str, float]] = [("60日结构线", low60_p), ("核心初始止损", init_stop_core)]
+            if chandelier_stop > 0:
+                candidates.append(("核心吊灯4.5ATR", chandelier_stop))
+            if be_floor > 0:
+                candidates.append(("保本线", be_floor))
+            hard_stop_source, hard_stop_val = max(candidates, key=lambda x: x[1])
+            hard_stop = round(hard_stop_val, 2)
+            r_unit_core = max(cost - init_stop_core, s["atr20"], 0.01)
+            tp1_price = round(cost + limits.partial_tp_r * r_unit_core, 2)
+        elif effective_tier in ("swing", "broken_exit"):
             chand_active = peak_price >= cost + 1.5 * s["atr20"]
             chandelier_stop = round(max(0.01, peak_price - 3.0 * s["atr20"]), 2) if chand_active else 0.0
             be_floor = round(cost * 1.005, 2) if tp1_done else 0.0
-            candidates: list[tuple[str, float]] = [("20日低", low20_p), ("初始止损", init_stop)]
+            candidates = [("20日低", low20_p), ("初始止损", init_stop)]
             if chandelier_stop > 0:
                 candidates.append(("吊灯3ATR", chandelier_stop))
             if be_floor > 0:
@@ -483,6 +572,10 @@ def analyze_personal(
             "pnl": pnl,
             "pnl_pct": pnl_pct,
             "regime": regime,
+            "tier": raw_tier,
+            "effective_tier": effective_tier,
+            "thesis_note": str(h.get("thesis_note") or "").strip(),
+            "invalidation_note": str(h.get("invalidation_note") or "").strip(),
             "entry_date": entry_date,
             "peak_price": peak_price,
             "initial_stop": init_stop,
@@ -495,6 +588,7 @@ def analyze_personal(
             "defer_hard_stop": defer_hard_stop,
             "risk_to_2atr": risk_to_2atr,
             "odd_lot_note": odd_lot_note,
+            **fview,
             **s,
         })
 
@@ -529,7 +623,23 @@ def analyze_personal(
         b = ashare.board(code)
         b_key = "star50" if b == "star" else ("chinext" if b == "chinext" else "csi300")
         idx_weak = bool(bench_weak.get(b_key, False))
-        risk_scale = 0.5 if (near_floor or idx_weak) else 1.0
+        fview = _extract_fund_view(
+            fund_stocks.get(code),
+            thesis_note=str(w.get("thesis_note") or "").strip(),
+            invalidation_note=str(w.get("invalidation_note") or "").strip(),
+        )
+        risk_scale_reasons: list[str] = []
+        if idx_weak:
+            risk_scale_reasons.append("指数偏弱")
+        if near_floor:
+            risk_scale_reasons.append("回撤警戒")
+        if fview["valuation_stretched"]:
+            risk_scale_reasons.append("估值偏高")
+        if fview["thesis_status"] == "watch":
+            risk_scale_reasons.append("基本面待察")
+        if isinstance(fview.get("urgent_unlock"), dict) and int(fview["urgent_unlock"].get("days_left") or 999) <= 45:
+            risk_scale_reasons.append("解禁临近")
+        risk_scale = 0.5 if risk_scale_reasons else 1.0
         raw_init_stop = round(max(0.01, min(float(s["low20_prior"]), float(s["last"]) - 2.0 * float(s["atr20"]))), 2)
         risk_dist = max(float(s["last"]) - raw_init_stop, float(s["atr20"]), 0.01)
         eff_init_stop = round(max(0.01, float(s["last"]) - risk_dist), 2)
@@ -558,10 +668,12 @@ def analyze_personal(
             "init_stop": eff_init_stop,
             "target_2r": target_2r,
             "risk_scale": risk_scale,
+            "risk_scale_reasons": risk_scale_reasons,
             "idx_weak": idx_weak,
             "sizing_qty": qty_chk,
             "sizing_decision": "APPROVED" if qty_chk > 0 else "REJECTED",
             "sizing_reason": reason_chk,
+            **fview,
             **s,
         })
 
@@ -610,9 +722,16 @@ def analyze_personal(
             port_eq = (1.0 + port_r).cumprod()
             port_dd_1y = round(float((port_eq / port_eq.cummax() - 1.0).min()), 4)
 
+    tier_lbls = {
+        "core": "核心长线",
+        "swing": "波段趋势",
+        "legacy_deep": "深套旧仓",
+        "broken_exit": "逻辑破损排雷",
+    }
     for row in holding_rows:
-        tags: list[str] = []
-        tags.append("深套旧仓" if row["regime"] == "legacy_deep" else "趋势仓")
+        tags: list[str] = [tier_lbls.get(row.get("effective_tier") or "", "波段趋势")]
+        if row.get("thesis_status") and row["thesis_status"] != "unverified":
+            tags.append(row["thesis_label"])
         if row["odd_lot_note"] or row["weight_pct"] < 0.02:
             tags.append("碎仓(<2%)")
         if row["code"] in held_redundant_codes:
@@ -649,6 +768,21 @@ def analyze_personal(
     as_of_date = max(as_of_dates) if as_of_dates else datetime.now(TZ).strftime("%Y-%m-%d")
     nxt_date = next_trading_date(data_dir, as_of_date)
 
+    fund_summary = None
+    if isinstance(fund_snap, dict):
+        fund_summary = {
+            "updated_at": str(fund_snap.get("updated_at") or ""),
+            "as_of_date": str(fund_snap.get("as_of_date") or ""),
+            "ai_used": bool(fund_snap.get("ai_used", False)),
+            "ai_model": str(fund_snap.get("ai_model") or ""),
+            "macro_policy_summary": str(fund_snap.get("macro_policy_summary") or ""),
+            "sector_briefs": list(fund_snap.get("sector_briefs") or []),
+            "industry_reports": list(fund_snap.get("industry_reports") or [])[:10],
+            "macro_reports": list(fund_snap.get("macro_reports") or [])[:6],
+            "policy_flashes": list(fund_snap.get("policy_flashes") or [])[:10],
+            "broken_codes": sorted(r["code"] for r in holding_rows + watch_rows if r.get("thesis_status") == "broken"),
+        }
+
     rep: dict[str, Any] = {
         "title": cfg.get("title") or "聚焦板块与持仓风控盯盘台",
         "generated_at": datetime.now(TZ).isoformat(timespec="seconds"),
@@ -679,6 +813,7 @@ def analyze_personal(
             "port_dd_1y": port_dd_1y,
         },
         "limits": asdict(limits),
+        "fundamentals": fund_summary,
         "sectors": sectors,
         "holdings": holding_rows,
         "watchlist": watch_rows,
@@ -704,6 +839,10 @@ def save_and_rebuild_personal(
     reset_baseline: bool = False,
     live: bool = True,
     send_notify: bool | None = None,
+    *,
+    refresh_fundamentals: bool = False,
+    force_fundamentals: bool = False,
+    gemini_api_key: str = "",
 ) -> dict[str, Any]:
     """校验并原子写入 paper/state/my_desk.json，增量补齐历史日线并重算次日操作指导与个人看板。"""
     if not isinstance(cfg, dict):
@@ -783,6 +922,15 @@ def save_and_rebuild_personal(
         raw_reg = str(raw_h.get("regime") if "regime" in raw_h else (prev_h.get("regime") or "")).strip().lower()
         if raw_reg in ("trend", "legacy_deep", "auto"):
             ch["regime"] = raw_reg
+        raw_tier = str(raw_h.get("tier") if "tier" in raw_h else (prev_h.get("tier") or "")).strip().lower()
+        if raw_tier in ("core", "swing", "auto"):
+            ch["tier"] = raw_tier
+        thesis_note = str(raw_h.get("thesis_note") if "thesis_note" in raw_h else (prev_h.get("thesis_note") or "")).strip()
+        if thesis_note:
+            ch["thesis_note"] = thesis_note
+        inv_note = str(raw_h.get("invalidation_note") if "invalidation_note" in raw_h else (prev_h.get("invalidation_note") or "")).strip()
+        if inv_note:
+            ch["invalidation_note"] = inv_note
         peak_val = _opt_pos_float(raw_h.get("peak_price")) if "peak_price" in raw_h else _opt_pos_float(prev_h.get("peak_price"))
         if peak_val is not None:
             ch["peak_price"] = round(peak_val, 3)
@@ -815,11 +963,18 @@ def save_and_rebuild_personal(
         if code in seen_codes or code in seen_watch:
             continue
         seen_watch.add(code)
-        clean_watch.append({
+        cw: dict[str, Any] = {
             "code": code,
             "name": str(raw_w.get("name") or code).strip() or code,
             "sector": str(raw_w.get("sector") or "自选").strip() or "自选",
-        })
+        }
+        w_tn = str(raw_w.get("thesis_note") or "").strip()
+        if w_tn:
+            cw["thesis_note"] = w_tn
+        w_in = str(raw_w.get("invalidation_note") or "").strip()
+        if w_in:
+            cw["invalidation_note"] = w_in
+        clean_watch.append(cw)
 
     if not clean_holdings and not clean_watch and cash <= 0:
         raise ValueError("请至少保留一只持仓、自选股或填写可用现金")
@@ -873,18 +1028,38 @@ def save_and_rebuild_personal(
     if missing_after:
         raise ValueError(f"未能获取到以下标的的历史日线，请核对代码或网络后重试：{', '.join(missing_after)}")
 
-    rep = analyze_personal(clean_cfg, data_dir=data_path, live=live)
+    fund_snap: dict[str, Any] | None = None
+    if refresh_fundamentals and live:
+        try:
+            from desk import fundamentals as fund_mod
+            fund_snap = fund_mod.get_fundamentals_snapshot(
+                clean_cfg,
+                state_dir=state_dir,
+                live=True,
+                force=force_fundamentals,
+                api_key=gemini_api_key,
+            )
+        except Exception:  # noqa: BLE001
+            fund_snap = None
+
+    rep = analyze_personal(
+        clean_cfg,
+        data_dir=data_path,
+        live=live,
+        state_dir=Path(state_dir),
+        fundamentals=fund_snap,
+    )
     if clean_cfg["baseline_equity"] <= 0:
         clean_cfg["baseline_equity"] = float(rep["account"]["baseline_equity"])
 
-    # 回写单调递增的 peak_price（仅趋势仓）与超卖暂缓截止状态
+    # 回写单调递增的 peak_price（仅趋势/核心仓）与超卖暂缓截止状态
     rep_h_map = {r["code"]: r for r in rep.get("holdings") or []}
     plan_act_map = {a["code"]: a for a in (rep.get("next_day_plan") or {}).get("actions") or []}
     for ch in clean_holdings:
         rh = rep_h_map.get(ch["code"])
         if not rh:
             continue
-        if rh.get("regime") == "trend":
+        if rh.get("regime") == "trend" or rh.get("effective_tier") in ("core", "swing"):
             ch["peak_price"] = round(max(float(ch.get("peak_price") or 0.0), float(rh.get("peak_price") or 0.0)), 3)
             ch.pop("defer_until", None)
             ch.pop("defer_hard_stop", None)
@@ -1035,6 +1210,10 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
         dd120 = float(h.get("dd120") or 0.0)
         rsi14 = float(h.get("rsi14") if h.get("rsi14") is not None else 50.0)
         regime = str(h.get("regime") or ("legacy_deep" if (pnl_pct <= -0.20 or dd120 <= -0.30) else "trend"))
+        thesis_status = str(h.get("thesis_status") or "unverified")
+        thesis_label = str(h.get("thesis_label") or "⚪ 待拉取")
+        red_flags = list(h.get("red_flags") or [])
+        effective_tier = str(h.get("effective_tier") or ("broken_exit" if thesis_status == "broken" else ("legacy_deep" if regime == "legacy_deep" else "swing")))
         tp1_done = bool(h.get("tp1_done", False))
         tp1_price = float(h.get("tp1_price") or target_1_5r)
         defer_until = str(h.get("defer_until") or "").strip() or None
@@ -1043,7 +1222,7 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
         if h.get("hard_stop") and float(h["hard_stop"]) > 0:
             hard_stop = float(h["hard_stop"])
             hard_stop_src = str(h.get("hard_stop_source") or "锚定防线")
-        elif regime == "legacy_deep":
+        elif effective_tier == "legacy_deep":
             hard_stop = low20_ref
             hard_stop_src = "20日低"
         else:
@@ -1054,7 +1233,7 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
         broke_hard = hard_stop > 0 and last <= hard_stop
         stop_line_normal = (
             f"{hard_stop:.2f}({hard_stop_src}) / {stop_2atr:.2f}(参考2×ATR)"
-            if (regime == "legacy_deep" and abs(hard_stop - stop_2atr) >= 0.01 and stop_2atr > 0)
+            if (effective_tier == "legacy_deep" and abs(hard_stop - stop_2atr) >= 0.01 and stop_2atr > 0)
             else f"{hard_stop:.2f}({hard_stop_src})"
         )
 
@@ -1081,6 +1260,30 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "reason": f"占比仅 {w_pct:.2%}" + (f"且{odd_note}" if odd_note else "，净值贡献微弱"),
                 "mv": h["mv"],
             })
+        elif thesis_status == "broken":
+            sq, lnote = valid_sell_qty(code, qty, 1.0)
+            rf_txt = str(red_flags[0]) if red_flags else "触发基本面/合规红线"
+            do_now = f"基本面/合规证伪（{rf_txt[:42]}），开盘/现价 {last:.2f} 直接全卖 {sq:,} 股，取消核心保护与超卖暂缓"
+            actions.append({
+                "priority": 1,
+                "code": code,
+                "name": h["name"],
+                "board_label": h["board_label"],
+                "sector": sector,
+                "side": "sell",
+                "exec_type": "sell_now",
+                "exec_label": "🔴 立即卖出",
+                "action": "立即全清（逻辑破损/排雷）",
+                "suggested_qty": sq,
+                "lot_note": lnote,
+                "do_now": do_now,
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": do_now,
+                "stop_line": f"基本面排雷（{thesis_label}）",
+                "reason": f"红线排雷：{rf_txt}",
+                "mv": h["mv"],
+            })
         elif floor_breached and trend == "弱势承压":
             sq, lnote = valid_sell_qty(code, qty, 0.5)
             sell_verb = "全卖" if sq == qty else "卖出"
@@ -1104,7 +1307,7 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "reason": f"权益跌破 {limits.max_further_drawdown:.0%} 地板线且走势弱于双均线",
                 "mv": h["mv"],
             })
-        elif regime == "legacy_deep" and broke_low20:
+        elif effective_tier == "legacy_deep" and broke_low20:
             is_weak_reduce = need_reduce and code in weak_legs
             frac = 1.0 if is_weak_reduce else 0.5
             sq, lnote = valid_sell_qty(code, qty, frac)
@@ -1187,8 +1390,9 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                     "reason": reason,
                     "mv": h["mv"],
                 })
-        elif regime == "trend" and broke_hard:
+        elif effective_tier in ("core", "swing") and broke_hard:
             sq, lnote = valid_sell_qty(code, qty, 1.0)
+            tier_name = "核心长线仓" if effective_tier == "core" else "趋势仓"
             actions.append({
                 "priority": 1,
                 "code": code,
@@ -1206,10 +1410,10 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "lower_stop": "",
                 "trigger_zone": f"不用等反弹！现价 {last:.2f} 已破锚定防线 {hard_stop:.2f}({hard_stop_src})，直接全卖 {sq:,} 股",
                 "stop_line": f"已破{hard_stop_src} {hard_stop:.2f}",
-                "reason": f"趋势仓触及锚定只升不降防线({hard_stop_src})，果断全清保护本金/利润",
+                "reason": f"{tier_name}触及锚定只升不降防线({hard_stop_src})，果断全清保护本金/利润",
                 "mv": h["mv"],
             })
-        elif need_reduce and code in weak_legs:
+        elif need_reduce and code in weak_legs and not (effective_tier == "core" and thesis_status == "strong"):
             partner = weak_legs[code]
             sq, lnote = valid_sell_qty(code, qty, 0.5)
             sell_verb = "全卖" if sq == qty else "卖出"
@@ -1239,7 +1443,7 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 sell_hi = max(ma20, ma60)
                 rebound_s = f"{ma20:.2f}–{sell_hi:.2f}" if sell_hi > ma20 * 1.005 else f"{ma20:.2f}"
                 rem_s = "（全清）" if sq == qty else f"（先卖一半，余 {qty - sq:,} 股）"
-                if regime == "legacy_deep" and rsi14 < 30.0:
+                if effective_tier == "legacy_deep" and rsi14 < 30.0:
                     eff_low = round(max(0.01, last - 1.0 * atr20), 2)
                     eff_low_lbl = "-1×ATR硬底"
                 else:
@@ -1267,7 +1471,7 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                     "reason": reason,
                     "mv": h["mv"],
                 })
-        elif regime == "trend" and not tp1_done and tp1_price > 0 and last >= tp1_price:
+        elif effective_tier in ("core", "swing") and not tp1_done and tp1_price > 0 and last >= tp1_price:
             sq, lnote = valid_sell_qty(code, qty, 0.5)
             be_px = round(cost * 1.005, 2) if cost > 0 else hard_stop
             actions.append({
@@ -1287,11 +1491,34 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "lower_stop": f"余仓条件止损上移至保本线 {be_px:.2f}",
                 "trigger_zone": f"↗️ 现价/冲高 {tp1_price:.2f} 先卖 {sq:,} 股｜↘️ 余仓止损移至保本 {be_px:.2f}",
                 "stop_line": f"保本线 {be_px:.2f} / 当前防线 {hard_stop:.2f}({hard_stop_src})",
-                "reason": "趋势仓达 2R 盈利目标（全双创实证 X7 最低回撤纪律），先锁一半利润",
+                "reason": "达 2R 盈利目标（全双创实证 X7 最低回撤纪律），先锁一半利润",
+                "mv": h["mv"],
+            })
+        elif effective_tier == "core" and broke_low20 and not broke_hard:
+            do_now = f"今日不用买卖（持有 {qty:,} 股）｜虽跌破20日低({low20_ref:.2f})但基本面未证伪({thesis_label})，守60日结构防线 {hard_stop:.2f}({hard_stop_src})"
+            actions.append({
+                "priority": 3,
+                "code": code,
+                "name": h["name"],
+                "board_label": h["board_label"],
+                "sector": sector,
+                "side": "hold",
+                "exec_type": "hold",
+                "exec_label": "⚪ 暂不动",
+                "action": "暂不动·核心仓守60日结构线",
+                "suggested_qty": 0,
+                "lot_note": f"核心仓宽防线 {hard_stop:.2f}（防短期洗盘，破线或逻辑证伪才退出）",
+                "do_now": do_now,
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": do_now,
+                "stop_line": stop_line_normal,
+                "reason": f"核心长线逻辑未破({thesis_label})，放宽至 60 日结构线防短期洗盘；若出现公告/财报红线仍立即退出",
                 "mv": h["mv"],
             })
         elif trend == "趋势走强":
-            tp_note = f"，冲高 {tp1_price:.2f}(2R) 减半保本" if (regime == "trend" and not tp1_done and tp1_price > last) else ""
+            tp_note = f"，冲高 {tp1_price:.2f}(2R) 减半保本" if (effective_tier in ("core", "swing") and not tp1_done and tp1_price > last) else ""
+            f_note = f" · {thesis_label}" if thesis_status != "unverified" else ""
             do_now = f"今日不用买卖（持有 {qty:,} 股）｜APP挂条件止损 {hard_stop:.2f}({hard_stop_src}){tp_note}"
             actions.append({
                 "priority": 3,
@@ -1310,7 +1537,7 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "lower_stop": "",
                 "trigger_zone": do_now,
                 "stop_line": stop_line_normal,
-                "reason": "同时站上 MA20 与 MA60，按锚定防线持有不猜顶",
+                "reason": f"同时站上 MA20 与 MA60，按锚定防线持有不猜顶{f_note}",
                 "mv": h["mv"],
             })
         elif trend == "反弹修复":
@@ -1338,7 +1565,7 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "mv": h["mv"],
             })
         else:
-            cut_q, cut_note = valid_sell_qty(code, qty, 1.0 if regime == "trend" else 0.50)
+            cut_q, cut_note = valid_sell_qty(code, qty, 1.0 if effective_tier in ("core", "swing") else 0.50)
             do_now = f"今日不用买卖（持有 {qty:,} 股）｜APP挂止损 {hard_stop:.2f}({hard_stop_src})，跌破减/清 {cut_q:,} 股"
             actions.append({
                 "priority": 3,
@@ -1392,6 +1619,13 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
             eff_decision = str(w.get("sizing_decision") or "")
             eff_reason = raw_reason
 
+        w_thesis_status = str(w.get("thesis_status") or "unverified")
+        w_thesis_label = str(w.get("thesis_label") or "⚪ 待拉取")
+        w_fund_score = w.get("fund_score")
+        w_red_flags = list(w.get("red_flags") or [])
+        w_unlock = w.get("urgent_unlock") if isinstance(w.get("urgent_unlock"), dict) else None
+        w_scale_reasons = list(w.get("risk_scale_reasons") or [])
+
         if floor_breached:
             do_now = f"今日不买｜总权益已触及 {limits.max_further_drawdown:.0%} 硬地板（¥{equity_floor:,.0f}），暂停一切新开仓"
             actions.append({
@@ -1412,6 +1646,52 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "trigger_zone": do_now,
                 "stop_line": f"{w_init_stop:.2f}(初始止损) → {w_target:.2f}(2R)",
                 "reason": eff_reason,
+                "mv": 0.0,
+            })
+        elif w_thesis_status == "broken":
+            rf_txt = str(w_red_flags[0]) if w_red_flags else "触发基本面/合规红线"
+            do_now = f"今日不买｜基本面/合规排雷拦截：{rf_txt[:42]}"
+            actions.append({
+                "priority": 4,
+                "code": code,
+                "name": w["name"],
+                "board_label": w["board_label"],
+                "sector": sector,
+                "side": "watch",
+                "exec_type": "watch",
+                "exec_label": "⏸ 暂不买",
+                "action": "暂不买（基本面/合规排雷拦截）",
+                "suggested_qty": 0,
+                "lot_note": f"排雷一票否决（{w_thesis_label}）",
+                "do_now": do_now,
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": do_now,
+                "stop_line": f"{w_init_stop:.2f}(初始止损) → {w_target:.2f}(2R)",
+                "reason": rf_txt,
+                "mv": 0.0,
+            })
+        elif w_unlock and int(w_unlock.get("days_left") or 999) <= 30:
+            ul_txt = f"{w_unlock.get('free_date')}（{w_unlock.get('days_left')}天后）解禁占总股本 {float(w_unlock.get('total_ratio') or 0):.1%}/流通 {float(w_unlock.get('free_ratio') or 0):.1%}"
+            do_now = f"今日不买｜临近大额限售解禁（{ul_txt}），等抛压落地后再评估"
+            actions.append({
+                "priority": 4,
+                "code": code,
+                "name": w["name"],
+                "board_label": w["board_label"],
+                "sector": sector,
+                "side": "watch",
+                "exec_type": "watch",
+                "exec_label": "⏸ 暂不买",
+                "action": "暂不买（临近大额限售解禁）",
+                "suggested_qty": 0,
+                "lot_note": "30天内大额解禁窗口回避",
+                "do_now": do_now,
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": do_now,
+                "stop_line": f"{w_init_stop:.2f}(初始止损) → {w_target:.2f}(2R)",
+                "reason": ul_txt,
                 "mv": 0.0,
             })
         elif limits.block_buy_at_max_positions and open_cnt >= limits.target_max_positions:
@@ -1503,9 +1783,12 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "mv": 0.0,
             })
         elif eff_decision == "APPROVED":
-            scale_note = "（指数偏弱/回撤警戒·已自动半仓）" if risk_scale < 1.0 else ""
+            scale_why = "、".join(w_scale_reasons) if w_scale_reasons else "指数偏弱/回撤警戒"
+            scale_note = f"（{scale_why}·已自动半仓）" if risk_scale < 1.0 else ""
+            f_note = f" · {w_thesis_label}" + (f"({w_fund_score}分)" if w_fund_score is not None else "") if w_thesis_status != "unverified" else ""
             cap_note = f"；当前持仓 {open_cnt} 只高于精简目标 {limits.target_max_positions} 只（不拦买入，可同步逢高减冗余仓）" if open_cnt >= limits.target_max_positions else ""
             do_now = f"14:45 确认不破 MA20({w['ma20']:.2f}) 买 ≤{eff_qty:,} 股，成交即挂止损 {w_init_stop:.2f} / 2R 目标 {w_target:.2f}{scale_note}"
+            rank_score = _strength_score(w) + ((float(w_fund_score) - 50.0) / 25.0 if w_fund_score is not None else 0.0)
             actions.append({
                 "priority": 2,
                 "code": code,
@@ -1523,9 +1806,9 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "lower_stop": "",
                 "trigger_zone": do_now,
                 "stop_line": f"{w_init_stop:.2f}(初始止损)",
-                "reason": f"通过全部6道买点硬门，按真实止损距控风险{scale_note}{cap_note}",
+                "reason": f"通过全部8道买点硬门{f_note}，按真实止损距控风险{scale_note}{cap_note}",
                 "mv": 0.0,
-                "_score": _strength_score(w),
+                "_score": rank_score,
             })
         else:
             do_now = f"今日不买｜{eff_reason}"
@@ -1659,6 +1942,24 @@ def render_action_plan_md(rep: dict[str, Any]) -> str:
     ])
     for c in plan.get("contingencies") or []:
         lines.append(f"- {c}")
+    fund = rep.get("fundamentals")
+    if isinstance(fund, dict):
+        lines.extend([
+            "",
+            f"## 🏛️ 政策 · 产业趋势 · 公司基本面体检（更新于 {fund.get('updated_at') or '—'}）",
+        ])
+        if fund.get("macro_policy_summary"):
+            ai_tag = f"（AI综合: {fund.get('ai_model')}）" if fund.get("ai_used") else "（官方结构化汇总）"
+            lines.append(f"- **宏观/政策基调{ai_tag}**：{fund['macro_policy_summary']}")
+        if fund.get("broken_codes"):
+            lines.append(f"- **⚠️ 红线排雷标的**：{', '.join(fund['broken_codes'])}")
+        for h in rep.get("holdings") or []:
+            if h.get("thesis_status") and h.get("thesis_status") != "unverified":
+                sc_s = f"{h['fund_score']}分" if h.get("fund_score") is not None else "—"
+                rev_s = f"营收{h['rev_yoy']:+.1f}%" if h.get("rev_yoy") is not None else ""
+                pe_s = f"PE_TTM {h['pe_ttm']:.1f}" if h.get("pe_ttm") is not None else ""
+                meta = " · ".join(x for x in (sc_s, rev_s, pe_s, h.get("report_period") or "") if x)
+                lines.append(f"- **持仓 {h['code']} {h['name']}**：{h.get('thesis_label')}（{meta}）")
     return "\n".join(lines) + "\n"
 
 
@@ -1813,7 +2114,7 @@ _WORKBENCH_HTML = r"""
     <div class="tbl-wrap">
       <table>
         <thead>
-          <tr><th>校验</th><th>代码(6位)</th><th>名称</th><th>板块分类</th><th class="num">持仓股数</th><th class="num">成本价</th><th class="num">实盘参考价</th><th>操作</th></tr>
+          <tr><th>校验</th><th>代码(6位)</th><th>名称</th><th>板块分类</th><th title="核心长线使用60日结构宽防线（基本面证伪仍立即退出）；自动根据基本面强度与回撤判定">仓位分层</th><th class="num">持仓股数</th><th class="num">成本价</th><th class="num">实盘参考价</th><th>操作</th></tr>
         </thead>
         <tbody id="wb-holdings-tbody"></tbody>
       </table>
@@ -1935,17 +2236,19 @@ _WORKBENCH_JS = r"""
           ? `<span class="tag warn-tag" title="${esc(h.warnings.join('；'))}">⚠️ ${esc(h.warnings[0])}</span>`
           : `<span class="tag" style="color:#8de8b5;border-color:rgba(48,164,108,.45)">✅ 正常</span>`;
         const refPx = h.live_price != null ? Number(h.live_price).toFixed(2) : (h.current_price != null ? Number(h.current_price).toFixed(2) : '—');
+        const tierVal = (h.tier === 'core' || h.tier === 'swing') ? h.tier : 'auto';
         return `<tr>
           <td>${badge}</td>
           <td><input class="wb-input code" value="${esc(h.code)}" oninput="wbUpdateHolding(${i},'code',this.value)"></td>
           <td><input class="wb-input" style="width:92px;" value="${esc(h.name)}" oninput="wbUpdateHolding(${i},'name',this.value)"></td>
           <td><input class="wb-input" list="wb-sector-list" style="width:110px;" value="${esc(h.sector || '待分类')}" oninput="wbUpdateHolding(${i},'sector',this.value)"></td>
+          <td><select class="wb-input" style="width:84px;" onchange="wbUpdateHolding(${i},'tier',this.value)"><option value="auto"${tierVal==='auto'?' selected':''}>自动</option><option value="core"${tierVal==='core'?' selected':''}>核心长线</option><option value="swing"${tierVal==='swing'?' selected':''}>波段趋势</option></select></td>
           <td class="num"><input type="number" min="1" step="1" class="wb-input num" value="${esc(h.qty)}" oninput="wbUpdateHolding(${i},'qty',Number(this.value))"></td>
           <td class="num"><input type="number" min="0.001" step="0.001" class="wb-input num" value="${esc(h.cost)}" oninput="wbUpdateHolding(${i},'cost',Number(this.value))"></td>
           <td class="num mono muted">${esc(refPx)}</td>
           <td><button type="button" class="wb-btn danger-xs" onclick="wbDelHolding(${i})">删</button></td>
         </tr>`;
-      }).join('') || '<tr><td colspan="8" class="muted">暂无持仓（可通过上方截图识别、文本粘贴或下方搜索添加）</td></tr>';
+      }).join('') || '<tr><td colspan="9" class="muted">暂无持仓（可通过上方截图识别、文本粘贴或下方搜索添加）</td></tr>';
     }
     if (wb) {
       wb.innerHTML = wbWatchlist.map((w, i) => {
@@ -2166,7 +2469,7 @@ _WORKBENCH_JS = r"""
         limits: { ...wbExtraLimits, max_further_drawdown: maxDd, target_max_positions: maxPos },
         holdings: wbHoldings.map(h => {
           const obj = { code: String(h.code || '').trim(), name: String(h.name || '').trim(), sector: String(h.sector || '未分类').trim(), qty: Number(h.qty), cost: Number(h.cost) };
-          ['entry_date', 'regime', 'peak_price', 'initial_stop', 'tp1_done', 'defer_until', 'defer_hard_stop'].forEach(k => {
+          ['entry_date', 'regime', 'tier', 'thesis_note', 'invalidation_note', 'peak_price', 'initial_stop', 'tp1_done', 'defer_until', 'defer_hard_stop'].forEach(k => {
             if (h[k] != null && h[k] !== '') obj[k] = h[k];
           });
           return obj;
@@ -2273,6 +2576,29 @@ _WORKBENCH_JS = r"""
       alert('实时监控执行失败：' + (e.message || String(e)));
     }
     if (btnEl) { btnEl.textContent = oldTxt; btnEl.disabled = false; }
+  };
+
+  window.wbRefreshFundamentals = async function(btnEl) {
+    const oldTxt = btnEl ? btnEl.textContent : '';
+    if (btnEl) { btnEl.disabled = true; btnEl.textContent = '⏳ 抓财报/研报/政策中...'; }
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      try {
+        const saved = localStorage.getItem('ashare_desk_gemini_key');
+        if (saved && saved.trim()) headers['X-Gemini-Api-Key'] = saved.trim();
+      } catch (_) {}
+      const r = await fetch('/api/personal/refresh-fundamentals', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ use_ai: true }),
+      });
+      const res = await r.json();
+      if (!r.ok || !res.ok) throw new Error(res.error || '刷新基本面/政策失败');
+      window.location.href = '/my?t=' + Date.now();
+    } catch (e) {
+      alert('刷新基本面/政策失败：' + (e.message || String(e)));
+      if (btnEl) { btnEl.textContent = oldTxt; btnEl.disabled = false; }
+    }
   };
 
   window.wbCopyPlan = function(btnEl) {
@@ -2461,6 +2787,80 @@ def render_html(rep: dict[str, Any]) -> str:
         if acc.get("floor_breached")
         else f"<div class='banner ok'>🛡 15% 防火墙正常 · 距硬地板（{_money(acc.get('equity_floor'))}）尚余缓冲 {_money(acc.get('remaining_dd_budget'))} · 当前 2×ATR 同步止损总风险 {_money(acc.get('total_2atr_stop_risk'))}（{_pct(acc.get('total_2atr_stop_risk_pct'))}）</div>"
     )
+    broken_holds = [r for r in holdings if r.get("thesis_status") == "broken"]
+    if broken_holds:
+        bh_names = "、".join(f"{r['name']}({r['code']})" for r in broken_holds)
+        banner += f"\n  <div class='banner danger'>🚨 基本面/合规排雷警报：持仓 { _esc(bh_names) } 触发红线，已自动取消核心宽防线与超卖暂缓保护，请优先核实清仓</div>"
+
+    fund_meta = rep.get("fundamentals") if isinstance(rep.get("fundamentals"), dict) else None
+    all_rows_for_fund = list(holdings) + list(watch)
+    fund_rows_html = []
+    for r in all_rows_for_fund:
+        st_lbl = str(r.get("thesis_label") or "⚪ 待拉取")
+        st_cls = "p-now" if r.get("thesis_status") == "broken" else ("p-buy" if r.get("thesis_status") == "strong" else ("p-hold" if r.get("thesis_status") == "intact" else ("p-cond" if r.get("thesis_status") == "watch" else "p-watch")))
+        fsc = f"{r['fund_score']}分" if r.get("fund_score") is not None else "—"
+        pe_s = f"{float(r['pe_ttm']):.1f}" if r.get("pe_ttm") is not None else "—"
+        fpe_s = f"{float(r['fwd_pe_next']):.1f}" if r.get("fwd_pe_next") is not None else "—"
+        pb_s = f"{float(r['pb']):.2f}" if r.get("pb") is not None else "—"
+        rev_s = f"{float(r['rev_yoy']):+.1f}%" if r.get("rev_yoy") is not None else "—"
+        dnp_s = f"{float(r['deduct_np_yoy']):+.1f}%" if r.get("deduct_np_yoy") is not None else "—"
+        roe_s = f"{float(r['roe']):.1f}%" if r.get("roe") is not None else "—"
+        gm_s = f"{float(r['gross_margin']):.1f}%" if r.get("gross_margin") is not None else "—"
+        rp_s = _esc(r.get("report_period") or "")
+        ev_parts = []
+        if r.get("red_flags"):
+            ev_parts.append(f"<span class='up'>红线：{_esc('；'.join(r['red_flags'][:2]))}</span>")
+        if r.get("watch_flags"):
+            ev_parts.append(f"<span class='warn'>提示：{_esc('；'.join(r['watch_flags'][:2]))}</span>")
+        if r.get("positives"):
+            ev_parts.append(f"亮点：{_esc('；'.join(r['positives'][:2]))}")
+        if r.get("one_line_thesis"):
+            ev_parts.append(f"逻辑：{_esc(r['one_line_thesis'])}")
+        if r.get("invalidation_watch"):
+            ev_parts.append(f"盯防：{_esc(r['invalidation_watch'])}")
+        ev_html = "<br>".join(ev_parts) if ev_parts else "<span class='muted'>点右上角「🧠 刷新基本面/政策」拉取最新财报、预告、解禁、公告与研报</span>"
+        rep_cnt = int(r.get("report_count_90d") or 0)
+        buy_rat = float(r.get("buy_ratio") or 0.0)
+        cons_s = f"{rep_cnt}篇 · {buy_rat:.0%}买" if rep_cnt > 0 else "—"
+        role_s = "持仓" if r in holdings else "自选"
+        tier_map = {"core": "核心", "swing": "波段", "legacy_deep": "旧仓", "broken_exit": "排雷"}
+        tier_tag = tier_map.get(str(r.get("effective_tier") or ""), "自选") if r in holdings else "自选"
+        fund_rows_html.append(
+            f"<tr><td class='mono'>{_esc(r['code'])}</td>"
+            f"<td>{_esc(r['name'])}<div class='small muted'>{role_s}·{tier_tag}·{_esc(r.get('em_industry') or r.get('sector'))}</div></td>"
+            f"<td><span class='tag {st_cls}'>{_esc(st_lbl)}</span><div class='small mono muted'>综合 {fsc}</div></td>"
+            f"<td class='num mono'>{pe_s} / {fpe_s}<div class='small muted'>PB {pb_s}</div></td>"
+            f"<td class='num mono'>{rev_s} / {dnp_s}<div class='small muted'>ROE {roe_s} · 毛利 {gm_s} · {rp_s}</div></td>"
+            f"<td class='mono'>{cons_s}</td>"
+            f"<td class='wrap-cell'>{ev_html}</td></tr>"
+        )
+
+    fund_links_html = ""
+    macro_txt = "尚未拉取最新基本面/政策数据（点击右上角「🧠 刷新基本面/政策」即时抓取；云端交易日 15:35 收盘自动更新）"
+    fund_updated_s = "未更新"
+    if fund_meta:
+        fund_updated_s = f"更新于 {fund_meta.get('updated_at') or '—'}" + (f" · AI综合({fund_meta.get('ai_model')})" if fund_meta.get("ai_used") else " · 官方结构化直出")
+        if fund_meta.get("macro_policy_summary"):
+            macro_txt = str(fund_meta["macro_policy_summary"])
+        fl_items = []
+        for ir in (fund_meta.get("industry_reports") or [])[:4]:
+            title = _esc(ir.get("title") or "")
+            url = str(ir.get("url") or "")
+            meta_s = _esc(f"{ir.get('date', '')} {ir.get('industry', '')} {ir.get('org', '')}".strip())
+            lnk = f"<a href='{_esc(url)}' target='_blank' rel='noopener noreferrer'>{title}</a>" if url.startswith("https://") else title
+            fl_items.append(f"<li><span class='tag'>行业研报</span> {lnk} <span class='small muted'>({meta_s})</span></li>")
+        for pf in (fund_meta.get("policy_flashes") or [])[:4]:
+            fl_items.append(f"<li><span class='tag warn-tag'>政策快讯</span> {_esc(pf.get('title'))} <span class='small muted'>({_esc(pf.get('time'))})</span></li>")
+        if fl_items:
+            fund_links_html = "<ul>" + "".join(fl_items) + "</ul>"
+    fund_panel_html = (
+        f"<section class='panel'><h2>🏛️ 政策 · 产业趋势 · 公司基本面体检与排雷 <span class='small muted' style='font-weight:400;'>（{_esc(fund_updated_s)}）</span></h2>"
+        f"<div class='preview-box'><span><strong>宏观与政策基调：</strong>{_esc(macro_txt)}</span></div>"
+        f"<div class='tbl-wrap'><table><thead><tr>"
+        f"<th>代码</th><th>名称 / 分层</th><th>逻辑判定 / 评分</th><th class='num'>PE_TTM / 远期PE</th>"
+        f"<th class='num'>营收YoY / 扣非YoY</th><th>90日研报</th><th>关键证据 · 红线 · 盯防</th>"
+        f"</tr></thead><tbody>{''.join(fund_rows_html)}</tbody></table></div>{fund_links_html}</section>"
+    )
 
     def _pill_cls(a: dict[str, Any]) -> str:
         et = a.get("exec_type") or ""
@@ -2514,7 +2914,7 @@ def render_html(rep: dict[str, Any]) -> str:
         f"<td class='num mono {_cls(r['pnl'])}'>{_money(r['pnl'], True)}<div class='small'>{_pct(r['pnl_pct'], True)}</div></td>"
         f"<td class='num mono'>{float(r.get('hard_stop') or r['stop_2atr']):.2f}<div class='small muted'>{_esc(r.get('hard_stop_source') or '2×ATR')} · 风险 {_money(r['risk_to_2atr'])}</div></td>"
         f"<td class='num mono'>{r['ma20']:.2f} / {r['ma60']:.2f}<div class='small muted'>{_pct(r['vs_ma20_pct'], True)} / {_pct(r['vs_ma60_pct'], True)}</div></td>"
-        f"<td class='num mono'>{float(r.get('rsi14') if r.get('rsi14') is not None else 50.0):.1f}<div class='small muted'>{'深套旧仓' if (r.get('regime') == 'legacy_deep' or (not r.get('regime') and float(r.get('pnl_pct') or 0.0) <= -0.20)) else '趋势仓'}</div></td>"
+        f"<td class='num mono'>{float(r.get('rsi14') if r.get('rsi14') is not None else 50.0):.1f}<div class='small muted'>{'深套旧仓' if (r.get('regime') == 'legacy_deep' or (not r.get('regime') and float(r.get('pnl_pct') or 0.0) <= -0.20)) else ('核心长线' if r.get('effective_tier') == 'core' else '趋势仓')}</div></td>"
         f"<td><span class='tag'>{_esc(r['consolidation_tag'])}</span></td></tr>"
         for r in holdings
     )
@@ -2597,6 +2997,7 @@ ul {{ margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:12px; }}
           <button type="button" class="wb-btn primary" onclick="wbOpenModal('screenshot')">📸 上传截图更新持仓</button>
           <button type="button" class="wb-btn" onclick="wbOpenModal('editor')">✏️ 编辑持仓 / 自选</button>
           <button type="button" class="wb-btn" onclick="wbRefreshNow(this)">🔄 刷新行情与清单</button>
+          <button type="button" class="wb-btn" title="拉取东财最新F10财报、业绩预告、限售解禁、公告、机构研报与政策快讯（零Key可用；有Gemini Key时自动附加政策研判）" onclick="wbRefreshFundamentals(this)">🧠 刷新基本面/政策</button>
           <button type="button" class="wb-btn" title="立即将当前《操作指导清单》（P1/P2减仓、防守线、自选）推到企微，不含新闻；云端交易日08:50/15:35自动推" onclick="wbPushWecom(this)">📨 推操作清单到企微</button>
           <button type="button" class="wb-btn" title="立即现场抓实时行情+公告/新闻并强推预警卡片到企微；云端开盘时段(09:25-15:05)每15分钟自动巡检，有异动或新消息才推" onclick="wbRunMonitor(this)">📡 查盘中异动+新闻推企微</button>
           <a id="wb-logout-link" class="wb-btn" href="/logout" style="display:none;">🔒 退出</a>
@@ -2619,6 +3020,7 @@ ul {{ margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:12px; }}
     </tr></thead><tbody>{plan_rows}</tbody></table></div>
     <ul>{contingencies_li}</ul>
   </section>
+  {fund_panel_html}
   <section class="idx-bar">{idx_cards}</section>
   <section class="cards">
     <div class="card"><div class="card-k">当前总权益（含现金）</div><div class="card-v mono">{_money(acc.get('equity'))}</div><div class="card-sub muted">总成本 {_money(acc.get('total_cost'))}</div></div>
