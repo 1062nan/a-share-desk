@@ -243,17 +243,56 @@ class DeskHandler(SimpleHTTPRequestHandler):
 
     def _upgrade_report_plan(self, rep: dict[str, Any]) -> dict[str, Any]:
         if isinstance(rep, dict) and "account" in rep and "holdings" in rep:
+            lim = personal.parse_limits(rep.get("limits"))
             needs_upgrade = not (rep.get("next_day_plan") or {}).get("headline")
             if not needs_upgrade:
                 hlist = rep.get("holdings") or []
                 if any(isinstance(h, dict) and "hard_stop" not in h for h in hlist):
                     needs_upgrade = True
-            if needs_upgrade:
+            wlist = rep.get("watchlist") or []
+            has_stale_cap = (not lim.block_buy_at_max_positions) and (
+                any(isinstance(w, dict) and "target cap" in str(w.get("sizing_reason") or "") for w in wlist)
+                or any(isinstance(a, dict) and "持仓超上限" in str(a.get("action") or "") for a in ((rep.get("next_day_plan") or {}).get("actions") or []))
+            )
+            if needs_upgrade or has_stale_cap:
                 upgraded = dict(rep)
+                if has_stale_cap:
+                    acc = upgraded.get("account") or {}
+                    eq = float(acc.get("equity") or 0.0)
+                    cash = float(acc.get("cash") or 0.0)
+                    eq_floor = float(acc.get("equity_floor") or 0.0)
+                    new_watch = []
+                    for w in wlist:
+                        if isinstance(w, dict) and "target cap" in str(w.get("sizing_reason") or ""):
+                            nw = dict(w)
+                            stop_px = float(nw.get("init_stop") or nw.get("stop_2atr") or 0.0)
+                            target_px = float(nw.get("target_2r") or nw.get("target_1_5r") or 0.0)
+                            pre_px = nw.get("preclose")
+                            qty, reason = personal.size_personal_buy(
+                                code=str(nw.get("code") or ""),
+                                entry=round(float(nw.get("last") or 0.0), 2),
+                                stop=stop_px,
+                                target=target_px,
+                                equity=eq,
+                                cash=cash,
+                                equity_floor=eq_floor,
+                                open_positions=len(upgraded.get("holdings") or []),
+                                limits=lim,
+                                name=str(nw.get("name") or ""),
+                                prev_close=float(pre_px) if pre_px is not None else None,
+                                risk_scale=float(nw.get("risk_scale") or 1.0),
+                            )
+                            nw["sizing_qty"] = qty
+                            nw["sizing_decision"] = "APPROVED" if qty > 0 else "REJECTED"
+                            nw["sizing_reason"] = reason
+                            new_watch.append(nw)
+                        else:
+                            new_watch.append(w)
+                    upgraded["watchlist"] = new_watch
                 for_date = str(upgraded.get("next_trade_date") or (upgraded.get("next_day_plan") or {}).get("for_date") or "")
                 upgraded["next_day_plan"] = personal.build_next_day_plan(
                     upgraded,
-                    personal.parse_limits(upgraded.get("limits")),
+                    lim,
                     for_date,
                 )
                 return upgraded

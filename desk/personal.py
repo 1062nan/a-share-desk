@@ -42,6 +42,7 @@ class PersonalLimits:
     risk_per_trade: float = 0.015
     max_single_name: float = 0.30
     target_max_positions: int = 3
+    block_buy_at_max_positions: bool = False
     max_per_sector: int = 1
     max_chase_atr: float = 3.0
     partial_tp_r: float = 2.0
@@ -62,6 +63,7 @@ def parse_limits(raw: dict[str, Any] | None) -> PersonalLimits:
         risk_per_trade=float(raw.get("risk_per_trade", d.risk_per_trade)),
         max_single_name=float(raw.get("max_single_name", d.max_single_name)),
         target_max_positions=int(raw.get("target_max_positions", d.target_max_positions)),
+        block_buy_at_max_positions=bool(raw.get("block_buy_at_max_positions", d.block_buy_at_max_positions)),
         max_per_sector=max(1, int(raw.get("max_per_sector", d.max_per_sector))),
         max_chase_atr=max(0.5, float(raw.get("max_chase_atr", d.max_chase_atr))),
         partial_tp_r=max(1.0, float(raw.get("partial_tp_r", d.partial_tp_r))),
@@ -96,7 +98,7 @@ def size_personal_buy(
         return 0, "REJECT: non-positive equity"
     if equity <= equity_floor:
         return 0, f"REJECT: {limits.max_further_drawdown:.0%} drawdown floor breached"
-    if open_positions >= limits.target_max_positions:
+    if limits.block_buy_at_max_positions and open_positions >= limits.target_max_positions:
         return 0, "REJECT: open positions >= target cap (consolidate first)"
 
     b = ashare.board(code)
@@ -1366,7 +1368,7 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
         w_target = float(w.get("target_2r") or w.get("target_1_5r") or 0.0)
         chase_atr = float(w.get("chase_atr") or 0.0)
         risk_scale = float(w.get("risk_scale") or 1.0)
-        theo_qty, _ = size_personal_buy(
+        theo_qty, theo_reason = size_personal_buy(
             code=code,
             entry=round(float(w["last"]), 2),
             stop=w_init_stop,
@@ -1380,7 +1382,39 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
             prev_close=float(w["preclose"]),
             risk_scale=risk_scale,
         )
-        if floor_breached or open_cnt >= limits.target_max_positions:
+        raw_reason = str(w.get("sizing_reason") or "")
+        if (not limits.block_buy_at_max_positions) and "target cap" in raw_reason:
+            eff_qty = theo_qty
+            eff_decision = "APPROVED" if theo_qty > 0 else "REJECTED"
+            eff_reason = theo_reason
+        else:
+            eff_qty = int(w.get("sizing_qty") or 0)
+            eff_decision = str(w.get("sizing_decision") or "")
+            eff_reason = raw_reason
+
+        if floor_breached:
+            do_now = f"今日不买｜总权益已触及 {limits.max_further_drawdown:.0%} 硬地板（¥{equity_floor:,.0f}），暂停一切新开仓"
+            actions.append({
+                "priority": 4,
+                "code": code,
+                "name": w["name"],
+                "board_label": w["board_label"],
+                "sector": sector,
+                "side": "watch",
+                "exec_type": "watch",
+                "exec_label": "⏸ 暂不买",
+                "action": "暂不买（触15%硬地板）",
+                "suggested_qty": 0,
+                "lot_note": "已触及回撤地板熔断，严禁新开仓",
+                "do_now": do_now,
+                "upper_trigger": "",
+                "lower_stop": "",
+                "trigger_zone": do_now,
+                "stop_line": f"{w_init_stop:.2f}(初始止损) → {w_target:.2f}(2R)",
+                "reason": eff_reason,
+                "mv": 0.0,
+            })
+        elif limits.block_buy_at_max_positions and open_cnt >= limits.target_max_positions:
             do_now = f"今日不买｜需先缩仓至 ≤{limits.target_max_positions - 1} 只后再考虑"
             actions.append({
                 "priority": 4,
@@ -1399,7 +1433,7 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "lower_stop": "",
                 "trigger_zone": do_now,
                 "stop_line": f"{w_init_stop:.2f}(初始止损) → {w_target:.2f}(2R)",
-                "reason": w["sizing_reason"],
+                "reason": eff_reason,
                 "mv": 0.0,
             })
         elif limits.max_per_sector >= 1 and sector in held_sectors:
@@ -1437,7 +1471,7 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "exec_label": "⏸ 暂不买",
                 "action": "暂不买（未站稳双均线）",
                 "suggested_qty": 0,
-                "lot_note": f"名额允许（若触发信号核准 {int(w['sizing_qty']):,} 股）" if w["sizing_qty"] > 0 else w["sizing_reason"],
+                "lot_note": f"若站稳双均线可按真止损距核准 {eff_qty:,} 股" if eff_qty > 0 else eff_reason,
                 "do_now": do_now,
                 "upper_trigger": "",
                 "lower_stop": "",
@@ -1468,9 +1502,10 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "reason": f"虽站上双均线，但短期乖离 {chase_atr:.1f}×ATR 过高，防追高站岗",
                 "mv": 0.0,
             })
-        elif w["sizing_decision"] == "APPROVED":
+        elif eff_decision == "APPROVED":
             scale_note = "（指数偏弱/回撤警戒·已自动半仓）" if risk_scale < 1.0 else ""
-            do_now = f"14:45 确认不破 MA20({w['ma20']:.2f}) 买 ≤{int(w['sizing_qty']):,} 股，成交即挂止损 {w_init_stop:.2f} / 2R 目标 {w_target:.2f}{scale_note}"
+            cap_note = f"；当前持仓 {open_cnt} 只高于精简目标 {limits.target_max_positions} 只（不拦买入，可同步逢高减冗余仓）" if open_cnt >= limits.target_max_positions else ""
+            do_now = f"14:45 确认不破 MA20({w['ma20']:.2f}) 买 ≤{eff_qty:,} 股，成交即挂止损 {w_init_stop:.2f} / 2R 目标 {w_target:.2f}{scale_note}"
             actions.append({
                 "priority": 2,
                 "code": code,
@@ -1480,20 +1515,20 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "side": "buy",
                 "exec_type": "buy_conditional",
                 "exec_label": "🟢 条件买入",
-                "action": f"条件买入 ≤{int(w['sizing_qty']):,} 股",
-                "suggested_qty": int(w["sizing_qty"]),
-                "lot_note": f"按真止损距核准 ≤ {int(w['sizing_qty']):,} 股{scale_note}",
+                "action": f"条件买入 ≤{eff_qty:,} 股",
+                "suggested_qty": eff_qty,
+                "lot_note": f"按真止损距核准 ≤ {eff_qty:,} 股{scale_note}",
                 "do_now": do_now,
                 "upper_trigger": "",
                 "lower_stop": "",
                 "trigger_zone": do_now,
                 "stop_line": f"{w_init_stop:.2f}(初始止损)",
-                "reason": f"通过全部6道买点硬门，按真实止损距控风险{scale_note}",
+                "reason": f"通过全部6道买点硬门，按真实止损距控风险{scale_note}{cap_note}",
                 "mv": 0.0,
                 "_score": _strength_score(w),
             })
         else:
-            do_now = f"今日不买｜{w['sizing_reason']}"
+            do_now = f"今日不买｜{eff_reason}"
             actions.append({
                 "priority": 4,
                 "code": code,
@@ -1505,13 +1540,13 @@ def build_next_day_plan(rep: dict[str, Any], limits: PersonalLimits, next_date: 
                 "exec_label": "⏸ 暂不买",
                 "action": "暂不买（资金或风控未通过）",
                 "suggested_qty": 0,
-                "lot_note": w["sizing_reason"],
+                "lot_note": eff_reason,
                 "do_now": do_now,
                 "upper_trigger": "",
                 "lower_stop": "",
                 "trigger_zone": do_now,
                 "stop_line": f"{w_init_stop:.2f}(初始止损) → {w_target:.2f}(2R)",
-                "reason": w["sizing_reason"],
+                "reason": eff_reason,
                 "mv": 0.0,
             })
 
@@ -1758,7 +1793,7 @@ _WORKBENCH_HTML = r"""
     <div class="wb-row">
       <label>可用现金(¥)：<input type="number" step="0.01" min="0" id="wb-cash" class="wb-input num" style="width:118px;" value="0"></label>
       <label>最大再回撤(%)：<input type="number" step="1" min="1" max="50" id="wb-max-dd" class="wb-input num" style="width:66px;" value="15"></label>
-      <label>目标持仓上限(只)：<input type="number" step="1" min="1" max="20" id="wb-max-pos" class="wb-input num" style="width:62px;" value="4"></label>
+      <label title="仅用于提示逐步精简同板块冗余持仓，不限制新买入机会">精简目标(只)：<input type="number" step="1" min="1" max="20" id="wb-max-pos" class="wb-input num" style="width:62px;" value="4"></label>
       <label class="small muted"><input type="checkbox" id="wb-refresh-hist"> 顺带强制刷新日线</label>
       <label class="small muted"><input type="checkbox" id="wb-reset-base"> 以本次总权益重设回撤基准</label>
     </div>
@@ -1821,7 +1856,7 @@ _WORKBENCH_JS = r"""
   let wbImages = [];
   let wbHoldings = [];
   let wbWatchlist = [];
-  let wbExtraLimits = { risk_per_trade: 0.015, max_single_name: 0.30, max_per_sector: 1, max_chase_atr: 3.0, partial_tp_r: 2.0, min_reward: 1.5, allow_chinext: true, allow_star: true, allow_bse: false, allow_st: false };
+  let wbExtraLimits = { risk_per_trade: 0.015, max_single_name: 0.30, block_buy_at_max_positions: false, max_per_sector: 1, max_chase_atr: 3.0, partial_tp_r: 2.0, min_reward: 1.5, allow_chinext: true, allow_star: true, allow_bse: false, allow_st: false };
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -1958,6 +1993,7 @@ _WORKBENCH_JS = r"""
     wbExtraLimits = {
       risk_per_trade: lim.risk_per_trade != null ? lim.risk_per_trade : 0.015,
       max_single_name: lim.max_single_name != null ? lim.max_single_name : 0.30,
+      block_buy_at_max_positions: Boolean(lim.block_buy_at_max_positions),
       max_per_sector: lim.max_per_sector != null ? lim.max_per_sector : 1,
       max_chase_atr: lim.max_chase_atr != null ? lim.max_chase_atr : 3.0,
       partial_tp_r: lim.partial_tp_r != null ? lim.partial_tp_r : 2.0,
@@ -2588,7 +2624,7 @@ ul {{ margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:12px; }}
     <div class="card"><div class="card-k">当前总权益（含现金）</div><div class="card-v mono">{_money(acc.get('equity'))}</div><div class="card-sub muted">总成本 {_money(acc.get('total_cost'))}</div></div>
     <div class="card"><div class="card-k">持仓市值 / 仓位</div><div class="card-v mono">{_money(acc.get('market_value'))}</div><div class="card-sub muted">仓位 {_pct(acc.get('position_ratio'))} · 现金 {_money(acc.get('cash'))}</div></div>
     <div class="card"><div class="card-k">累计浮盈/浮亏</div><div class="card-v mono {_cls(acc.get('unrealized_pnl'))}">{_money(acc.get('unrealized_pnl'), True)}</div><div class="card-sub {_cls(acc.get('unrealized_pnl'))}">{_pct(acc.get('unrealized_pnl_pct'), True)}</div></div>
-    <div class="card"><div class="card-k">15% 防火墙地板 / 目标持仓</div><div class="card-v mono">{_money(acc.get('equity_floor'))}</div><div class="card-sub muted">持仓 {acc.get('holdings_count')} 只 · 目标 ≤ {lim.get('target_max_positions')} 只</div></div>
+    <div class="card"><div class="card-k">15% 防火墙地板 / 目标持仓</div><div class="card-v mono">{_money(acc.get('equity_floor'))}</div><div class="card-sub muted">持仓 {acc.get('holdings_count')} 只 · 精简目标 ≤ {lim.get('target_max_positions')} 只（不限新买入）</div></div>
   </section>
   <section class="cards">{sec_cards}</section>
   <section class="panel"><h2>当前持仓体检与锚定防线</h2><div class="tbl-wrap"><table><thead><tr>

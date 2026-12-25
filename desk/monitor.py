@@ -857,6 +857,11 @@ def evaluate_intraday_alerts(
 
         eff_surge = surge_base * 1.5 if board in ("chinext", "star") else surge_base
         if px > 0 and ma20 > 0 and ma60 > 0 and px > ma20 and px > ma60 and chg_pct >= eff_surge:
+            sq_w = int(w_plan.get("suggested_qty") or w.get("sizing_qty") or 0)
+            if sq_w > 0:
+                w_guidance = f"现价站上双均线，风控核准参考 ≤ {sq_w:,} 股（不限持仓只数，仍受单笔风险/现金/15%地板约束），等 14:45 尾盘确认不追高。"
+            else:
+                w_guidance = f"现价站上双均线，但当前未通过买点/资金风控（{w.get('sizing_reason') or '检查现金或板块去重'}），暂观察不追涨。"
             _emit(
                 code=c,
                 rule="watch_breakout",
@@ -865,7 +870,7 @@ def evaluate_intraday_alerts(
                 price=px,
                 chg_pct=chg_pct,
                 headline=f"自选站上双均线放量走强（{chg_pct:+.2%}）",
-                guidance=f"当前持仓 {len(holdings)} 只，仅在合规腾挪名额后按风控建议股数考虑介入，禁止追涨。",
+                guidance=w_guidance,
                 direction="up",
             )
 

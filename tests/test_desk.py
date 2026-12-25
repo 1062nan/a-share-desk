@@ -560,8 +560,11 @@ def test_personal_sizing_floor_cap_and_star_lot():
     q, why = size_personal_buy("300750", 200.0, 190.0, 220.0, equity=400_000, cash=50_000, equity_floor=400_067, open_positions=2, limits=lim)
     assert q == 0 and "15% drawdown floor" in why
 
-    # 2) 超出目标持仓数量上限拦截（督促先缩仓）
+    # 2) 默认不因目标持仓只数拦截新买点；仅在显式开启 block_buy_at_max_positions=True 时拦截
     q, why = size_personal_buy("300750", 200.0, 190.0, 220.0, equity=500_000, cash=50_000, equity_floor=400_000, open_positions=4, limits=lim)
+    assert why == "APPROVED" and q == 200
+    lim_cap = PersonalLimits(block_buy_at_max_positions=True)
+    q, why = size_personal_buy("300750", 200.0, 190.0, 220.0, equity=500_000, cash=50_000, equity_floor=400_000, open_positions=4, limits=lim_cap)
     assert q == 0 and "target cap" in why
 
     # 3) 单票 30% 上限截断：equity=100k, cash=100k, entry=10, stop=9.99 -> 按风险可买 15000 股，被 30% 单票上限卡在 3000 股
@@ -2247,3 +2250,79 @@ def test_monitor_open_noise_filter_and_close_confirm():
     assert close_hits[("600031", "tp1_reached")]["level"] == "action"
     assert close_hits[("688031", "close_confirm_exit")]["level"] == "action"
     assert close_hits[("300033", "close_confirm_buy")]["level"] == "action"
+
+
+def test_new_buy_not_blocked_by_target_max_positions(tmp_path):
+    from desk import personal
+    from desk.serve import DeskHandler
+
+    data_dir = tmp_path / "data"
+    daily_dir = data_dir / "daily"
+    for bc in ("000300", "000905", "399006", "000688"):
+        _write_synth_daily_csv(data_dir / f"bench_{bc}.csv", [3500.0 + i * 2.0 for i in range(130)], spread=0.005)
+    # 4 只持仓跨 3 个板块（其中 600041 与 600042 高度相关构成冗余对），目标精简为 3 只
+    base_up = [20.0 + i * 0.05 for i in range(130)]
+    base_down = [30.0 - i * 0.04 for i in range(130)]
+    _write_synth_daily_csv(daily_dir / "600041.csv", base_down, spread=0.01)
+    _write_synth_daily_csv(daily_dir / "600042.csv", [x * 1.2 for x in base_down], spread=0.01)
+    _write_synth_daily_csv(daily_dir / "600043.csv", base_up, spread=0.01)
+    _write_synth_daily_csv(daily_dir / "600044.csv", base_up, spread=0.01)
+    # 独立第 4 板块的自选股，温和趋势走强
+    _write_synth_daily_csv(daily_dir / "600045.csv", [18.0 + i * 0.06 for i in range(130)], spread=0.01)
+
+    cfg = {
+        "cash": 150000.0,
+        "limits": {"max_further_drawdown": 0.15, "target_max_positions": 3, "max_per_sector": 1, "max_chase_atr": 3.0},
+        "holdings": [
+            {"code": "600041", "name": "测试冗余甲", "sector": "板块甲", "qty": 1000, "cost": 30.0},
+            {"code": "600042", "name": "测试冗余乙", "sector": "板块甲", "qty": 1000, "cost": 36.0},
+            {"code": "600043", "name": "测试持仓丙", "sector": "板块乙", "qty": 1000, "cost": 22.0},
+            {"code": "600044", "name": "测试持仓丁", "sector": "板块丙", "qty": 1000, "cost": 22.0},
+        ],
+        "watchlist": [
+            {"code": "600045", "name": "测试独立新股", "sector": "板块丁"},
+        ],
+    }
+
+    # 1) 默认：持仓 4 > target_max_positions(3)，但新买点不受只数限制；旧冗余腿仍提示精简
+    rep = personal.analyze_personal(cfg, data_dir=data_dir, live=False)
+    w = rep["watchlist"][0]
+    assert w["sizing_decision"] == "APPROVED" and w["sizing_qty"] > 0
+    by_code = {a["code"]: a for a in rep["next_day_plan"]["actions"]}
+    assert by_code["600045"]["exec_type"] == "buy_conditional"
+    assert by_code["600045"]["suggested_qty"] == w["sizing_qty"]
+    assert "不拦买入" in by_code["600045"]["reason"]
+    assert any(by_code[c]["side"] == "sell" for c in ("600041", "600042"))
+
+    # 2) 触及 15% 硬地板仍拦截新开仓
+    cfg_floor = {**cfg, "baseline_equity": rep["account"]["equity"] * 1.25}
+    rep_floor = personal.analyze_personal(cfg_floor, data_dir=data_dir, live=False)
+    act_floor = next(a for a in rep_floor["next_day_plan"]["actions"] if a["code"] == "600045")
+    assert act_floor["exec_type"] == "watch" and "硬地板" in act_floor["action"]
+
+    # 3) 显式开启 block_buy_at_max_positions=True 恢复旧的拦截行为
+    cfg_cap = {**cfg, "limits": {**cfg["limits"], "block_buy_at_max_positions": True}}
+    rep_cap = personal.analyze_personal(cfg_cap, data_dir=data_dir, live=False)
+    act_cap = next(a for a in rep_cap["next_day_plan"]["actions"] if a["code"] == "600045")
+    assert act_cap["exec_type"] == "watch" and "持仓超上限" in act_cap["action"]
+
+    # 4) 缓存报告含旧版 "target cap" 拒绝时，_upgrade_report_plan 自动重算放行
+    stale = {
+        **rep,
+        "watchlist": [{**w, "sizing_qty": 0, "sizing_decision": "REJECTED", "sizing_reason": "REJECT: open positions >= target cap (consolidate first)"}],
+        "next_day_plan": {
+            **rep["next_day_plan"],
+            "actions": [
+                {**a, "side": "watch", "exec_type": "watch", "action": "暂不买（持仓超上限）", "suggested_qty": 0}
+                if a["code"] == "600045" else a
+                for a in rep["next_day_plan"]["actions"]
+            ],
+        },
+    }
+    handler = object.__new__(DeskHandler)
+    upgraded = handler._upgrade_report_plan(stale)
+    assert upgraded["watchlist"][0]["sizing_decision"] == "APPROVED"
+    assert upgraded["watchlist"][0]["sizing_qty"] > 0
+    up_act = next(a for a in upgraded["next_day_plan"]["actions"] if a["code"] == "600045")
+    assert up_act["exec_type"] == "buy_conditional" and up_act["suggested_qty"] > 0
+
