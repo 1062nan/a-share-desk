@@ -479,6 +479,14 @@ def fetch_stock_news(
     return deduped
 
 
+def _interval_elapsed(prev_ts: datetime, now_dt: datetime, interval_min: int) -> bool:
+    if interval_min <= 0:
+        return False
+    target_sec = interval_min * 60
+    grace_sec = min(120, int(target_sec * 0.15)) if interval_min >= 5 else 0
+    return (now_dt - prev_ts).total_seconds() >= (target_sec - grace_sec)
+
+
 def _in_cooldown(
     key: str,
     cur_price: float,
@@ -497,8 +505,7 @@ def _in_cooldown(
     prev_ts = _parse_dt(str(rec.get("ts") or ""), now_dt)
     if prev_ts is None:
         return False
-    elapsed_sec = (now_dt - prev_ts).total_seconds()
-    if elapsed_sec >= cooldown_minutes * 60:
+    if _interval_elapsed(prev_ts, now_dt, cooldown_minutes):
         return False
     last_px = float(rec.get("price") or 0.0)
     if last_px > 0 and cur_price > 0:
@@ -527,7 +534,7 @@ def _category_due(
     prev_ts = _parse_dt(str(prev_raw), now_dt)
     if prev_ts is None:
         return True
-    return (now_dt - prev_ts).total_seconds() >= interval_min * 60
+    return _interval_elapsed(prev_ts, now_dt, interval_min)
 
 
 def evaluate_intraday_alerts(
@@ -1033,12 +1040,16 @@ def evaluate_intraday_alerts(
 
     ts_now_iso = dt.isoformat(timespec="seconds")
     next_cat_push = dict(prev_cat_push)
+    triggered_categories: list[str] = []
     if any(a.get("category") == "action" for a in alerts):
         next_cat_push["action"] = ts_now_iso
+        triggered_categories.append("action")
     if any(a.get("category") == "anomaly" for a in alerts):
         next_cat_push["anomaly"] = ts_now_iso
+        triggered_categories.append("anomaly")
     if any(a.get("category") == "news" for a in alerts) or len(display_news) > 0:
         next_cat_push["news"] = ts_now_iso
+        triggered_categories.append("news")
 
     if news_should_deliver:
         all_seen_list = list(dict.fromkeys([*(state.get("seen_news_ids") or []), *(str(n.get("id") or "") for n in news_items)]))
@@ -1067,6 +1078,8 @@ def evaluate_intraday_alerts(
         "timestamp": ts_now_iso,
         "interval_minutes": int(mon_cfg.get("interval_minutes") or 15),
         "push_intervals": cat_intervals,
+        "triggered_categories": triggered_categories,
+        "last_push_by_category": next_cat_push,
         "forced": bool(force),
         "mode": rep.get("mode"),
         "account": acc,
@@ -1192,7 +1205,6 @@ def run_monitor_cycle(
             now_dt=dt,
         )
         next_state = eval_out.pop("next_state")
-        _atomic_write_json(mon_state_path, next_state)
 
         eff_webhook = (
             (webhook_override or "").strip()
@@ -1205,11 +1217,16 @@ def run_monitor_cycle(
         notify_res: dict[str, Any] = {"sent": False}
         if should_push:
             push_out = notify.push_monitor_report(eval_out, webhook_url=eff_webhook)
+            _atomic_write_json(mon_state_path, next_state)
             notify_res = {"sent": True, **push_out}
         elif push and not eff_webhook:
+            _atomic_write_json(mon_state_path, next_state)
             notify_res = {"sent": False, "reason": "未配置企微 Webhook"}
         elif push:
+            _atomic_write_json(mon_state_path, next_state)
             notify_res = {"sent": False, "reason": "无新增提醒与新消息（免打扰跳过）"}
+        else:
+            _atomic_write_json(mon_state_path, next_state)
 
         public_report = {
             **eval_out,

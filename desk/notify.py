@@ -303,7 +303,26 @@ def format_monitor_wecom_markdown(monitor_res: dict[str, Any], max_bytes: int = 
     snapshots = monitor_res.get("holdings_snapshot") or []
     interval_min = int(monitor_res.get("interval_minutes") or 15)
 
-    title_line = f"## 📡 A股实时行情与新闻监控（{hhmm}）"
+    if isinstance(monitor_res.get("triggered_categories"), list):
+        raw_cats = [str(c) for c in monitor_res["triggered_categories"]]
+    else:
+        raw_cats = [str(a.get("category") or "action") for a in alerts]
+        if news:
+            raw_cats.append("news")
+    cats = [c for c in ("action", "anomaly", "news") if c in raw_cats]
+
+    if cats == ["action"]:
+        title_line = f"## 🎯 A股盘中操作提醒（{hhmm}）"
+    elif cats == ["anomaly"]:
+        title_line = f"## ⚡ A股盘中行情异动（{hhmm}）"
+    elif cats == ["news"]:
+        title_line = f"## 📰 A股个股公告与新闻汇总（{hhmm}）"
+    elif len(cats) >= 2:
+        cat_lbl = {"action": "操作", "anomaly": "异动", "news": "新闻"}
+        title_line = f"## 📡 A股盘中监控（{'+'.join(cat_lbl[c] for c in cats)} · {hhmm}）"
+    else:
+        title_line = f"## 📡 A股盘中行情快照（{hhmm}）"
+
     day_pnl = acc.get("day_pnl_est")
     pnl_s = f" · 今日估盈亏 **{float(day_pnl):+,.0f}**" if day_pnl is not None else ""
     lines: list[str] = [
@@ -327,7 +346,13 @@ def format_monitor_wecom_markdown(monitor_res: dict[str, Any], max_bytes: int = 
 
     lines.append("")
     if alerts:
-        lines.append(f"### 🚨 <font color=\"warning\">即时操作提醒（{len(alerts)} 条）</font>")
+        alert_cats = {str(a.get("category") or "action") for a in alerts}
+        if "action" in alert_cats:
+            lines.append(f"### 🚨 <font color=\"warning\">即时操作提醒（{len(alerts)} 条）</font>")
+        elif "anomaly" in alert_cats:
+            lines.append(f"### ⚡ <font color=\"warning\">盘中行情异动（{len(alerts)} 条）</font>")
+        else:
+            lines.append(f"### 📰 <font color=\"warning\">重点公告/新闻提醒（{len(alerts)} 条）</font>")
         level_icon = {"critical": "🔴", "action": "🟠", "watch": "⚡"}
         for al in alerts:
             icon = level_icon.get(str(al.get("level") or "watch"), "⚡")

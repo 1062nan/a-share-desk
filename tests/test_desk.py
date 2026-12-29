@@ -3049,5 +3049,135 @@ def test_separate_monitor_push_intervals_buffering_and_disable(tmp_path):
         assert len(ch.encode("utf-8")) <= 3900
 
 
+def test_monitor_jitter_grace_dynamic_titles_and_safe_state_commit(tmp_path, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from desk import monitor, notify, personal
+
+    tz = ZoneInfo("Asia/Shanghai")
+
+    # 1. 云端调度秒级抖动容差：10:00:25 推送，action=15m / anomaly=45m / news=60m
+    prev_push = {
+        "action": "2026-12-29T10:00:25+08:00",
+        "anomaly": "2026-12-29T10:00:25+08:00",
+        "news": "2026-12-29T10:00:25+08:00",
+    }
+    t15 = datetime(2026, 12, 29, 10, 15, 15, tzinfo=tz)  # 14m50s
+    assert monitor._category_due("action", 15, prev_push, t15, force=False) is True
+    assert monitor._category_due("anomaly", 45, prev_push, t15, force=False) is False
+    assert monitor._category_due("news", 60, prev_push, t15, force=False) is False
+
+    t45 = datetime(2026, 12, 29, 10, 45, 15, tzinfo=tz)  # 44m50s
+    assert monitor._category_due("anomaly", 45, prev_push, t45, force=False) is True
+    assert monitor._category_due("news", 60, prev_push, t45, force=False) is False
+
+    t60 = datetime(2026, 12, 29, 11, 0, 10, tzinfo=tz)  # 59m45s
+    assert monitor._category_due("news", 60, prev_push, t60, force=False) is True
+
+    # 2. 动态企微卡片标题与告警分节标题
+    base = {
+        "timestamp": "2026-12-29T13:15:10+08:00",
+        "account": {"equity": 100000.0, "equity_floor": 85000.0, "floor_breached": False, "position_ratio": 0.8, "cash": 20000.0},
+        "indices": {},
+        "holdings_snapshot": [],
+        "push_intervals": {"action": 15, "anomaly": 45, "news": 60},
+    }
+    c_act = "\n".join(notify.format_monitor_wecom_markdown({
+        **base,
+        "triggered_categories": ["action"],
+        "alerts": [{"code": "600001", "rule": "stop_breach", "category": "action", "level": "watch", "name": "测试甲", "price": 10.0, "chg_pct": -0.02, "headline": "待尾盘确认", "guidance": "观察"}],
+        "news": [],
+    }))
+    assert "🎯 A股盘中操作提醒（13:15）" in c_act
+    assert "### 🚨" in c_act
+    assert "新闻监控" not in c_act and "### 📰" not in c_act
+
+    c_ano = "\n".join(notify.format_monitor_wecom_markdown({
+        **base,
+        "triggered_categories": ["anomaly"],
+        "alerts": [{"code": "600001", "rule": "intraday_surge", "category": "anomaly", "level": "watch", "name": "测试甲", "price": 11.0, "chg_pct": 0.05, "headline": "走强", "guidance": "观察"}],
+        "news": [],
+    }))
+    assert "⚡ A股盘中行情异动（13:15）" in c_ano and "### ⚡" in c_ano
+
+    c_news = "\n".join(notify.format_monitor_wecom_markdown({
+        **base,
+        "triggered_categories": ["news"],
+        "alerts": [],
+        "news": [{"code": "600001", "stock_label": "测试甲(600001)", "kind": "news", "sentiment": "neutral", "title": "测试资讯", "time_short": "13:10", "url": ""}],
+    }))
+    assert "📰 A股个股公告与新闻汇总（13:15）" in c_news and "### 📰 个股最新公告与新闻（1 条）" in c_news
+
+    c_mix = "\n".join(notify.format_monitor_wecom_markdown({
+        **base,
+        "triggered_categories": ["action", "news"],
+        "alerts": [{"code": "600001", "rule": "stop_breach", "category": "action", "level": "watch", "name": "测试甲", "price": 10.0, "chg_pct": -0.02, "headline": "待尾盘确认", "guidance": "观察"}],
+        "news": [{"code": "600001", "stock_label": "测试甲(600001)", "kind": "news", "sentiment": "neutral", "title": "测试资讯", "time_short": "13:10", "url": ""}],
+    }))
+    assert "📡 A股盘中监控（操作+新闻 · 13:15）" in c_mix and "### 🚨" in c_mix and "### 📰" in c_mix
+
+    # 3. 企微推送异常时不得写入 monitor_state.json（避免丢未读新闻和推进冷却）
+    state_dir = tmp_path / "state"
+    data_dir = tmp_path / "data"
+    rep_dir = tmp_path / "reports"
+    state_dir.mkdir()
+    (data_dir / "daily").mkdir(parents=True)
+    rep_dir.mkdir()
+    (state_dir / "my_desk.json").write_text(
+        json.dumps({
+            "cash": 50000.0,
+            "holdings": [{"code": "600001", "name": "测试甲", "sector": "板块A", "qty": 1000, "cost": 10.0}],
+            "watchlist": [],
+            "notify": {"wecom_webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=TEST_ONLY"},
+            "monitor": {"enabled": True, "action_interval_minutes": 15, "anomaly_interval_minutes": 45, "news_interval_minutes": 60},
+        }),
+        encoding="utf-8",
+    )
+    fake_rep = {
+        "mode": "live_quotes",
+        "indices": {},
+        "account": {"equity": 60000.0, "equity_floor": 51000.0, "floor_breached": False, "position_ratio": 0.2, "cash": 50000.0},
+        "holdings": [{
+            "code": "600001", "name": "测试甲", "board": "main", "board_label": "主板", "sector": "板块A",
+            "qty": 1000, "cost": 10.0, "last": 10.5, "preclose": 10.0, "day_chg_pct": 0.05, "mv": 10500.0,
+            "regime": "trend", "rsi14": 55.0, "atr20": 0.5, "ma10": 10.0, "ma20": 10.0, "high20": 10.2,
+            "low20": 9.5, "low20_prior": 9.5, "hard_stop": 9.5, "hard_stop_source": "20日低", "stop_2atr": 9.5,
+        }],
+        "watchlist": [],
+        "next_day_plan": {"actions": []},
+    }
+    monkeypatch.setattr(personal, "analyze_personal", lambda cfg, **kw: fake_rep)
+    def _boom_push(*a, **kw):
+        raise ValueError("simulated wecom failure")
+    monkeypatch.setattr(notify, "push_monitor_report", _boom_push)
+    try:
+        monitor.run_monitor_cycle(
+            state_dir=state_dir, data_dir=data_dir, reports_dir=rep_dir,
+            force=True, push=True, live=False, now_dt=datetime(2026, 12, 29, 13, 15, tzinfo=tz),
+        )
+        raise AssertionError("expected ValueError")
+    except ValueError as e:
+        assert "simulated wecom failure" in str(e)
+    assert not (state_dir / "monitor_state.json").exists()
+
+    # 4. 看板 HTML 包含 wb-mon-last-push 占位元素
+    html_out = personal.render_html({
+        "title": "测试", "generated_at": "2026-12-29T13:15:00+08:00", "as_of_date": "2026-12-28",
+        "next_trade_date": "2026-12-30", "mode": "live_quotes", "indices": {}, "bench_weak": {},
+        "account": {"total_cost": 0.0, "market_value": 0.0, "cash": 50000.0, "equity": 50000.0,
+                    "position_ratio": 0.0, "unrealized_pnl": 0.0, "unrealized_pnl_pct": 0.0,
+                    "baseline_equity": 50000.0, "max_further_drawdown": 0.15, "equity_floor": 42500.0,
+                    "remaining_dd_budget": 7500.0, "floor_breached": False, "near_floor": False,
+                    "holdings_count": 0, "watchlist_count": 0, "total_2atr_stop_risk": 0.0,
+                    "total_2atr_stop_risk_pct": 0.0},
+        "limits": {}, "sectors": [], "holdings": [], "watchlist": [], "redundant_pairs": [],
+        "next_day_plan": {"for_date": "2026-12-29", "headline": "x", "summary": "x", "actions": [],
+                          "after_priority_1_2": {"holdings_count": 0, "cash": 50000.0, "cash_freed": 0.0, "position_ratio": 0.0, "total_2atr_stop_risk_pct": 0.0},
+                          "contingencies": []},
+    })
+    assert 'id="wb-mon-last-push"' in html_out
+
+
+
 
 

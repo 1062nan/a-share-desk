@@ -482,6 +482,20 @@ class DeskHandler(SimpleHTTPRequestHandler):
                 ((cfg or {}).get("notify") or {}).get("wecom_webhook")
                 or os.environ.get("WECOM_WEBHOOK_URL", "").strip()
             )
+            mon_last_push: dict[str, Any] = {}
+            mon_last_run_at = ""
+            if write_ok:
+                mst_path = self.server.state_dir / "monitor_state.json"
+                if mst_path.exists():
+                    try:
+                        mst = json.loads(mst_path.read_text(encoding="utf-8"))
+                        if isinstance(mst, dict):
+                            if isinstance(mst.get("last_push_by_category"), dict):
+                                mon_last_push = dict(mst["last_push_by_category"])
+                            mon_last_run_at = str(mst.get("last_run_at") or "")
+                    except Exception:  # noqa: BLE001
+                        mon_last_push = {}
+                        mon_last_run_at = ""
             self._send_json({
                 "ok": True,
                 "auth_enabled": bool(self.server.access_password),
@@ -493,6 +507,8 @@ class DeskHandler(SimpleHTTPRequestHandler):
                 "git_commit": _git_short_commit(),
                 "vision_model": vision_model,
                 "monitor_config": monitor.parse_monitor_config((cfg or {}).get("monitor")) if write_ok else None,
+                "monitor_last_push": mon_last_push,
+                "monitor_last_run_at": mon_last_run_at,
                 "config": cfg,
                 "action_plan_md": plan_md,
             })

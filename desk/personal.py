@@ -2303,6 +2303,7 @@ _WORKBENCH_HTML = r"""
       <label class="small muted" title="个股公告、利空/利好新闻资讯的汇总推送间隔（冷却期间新消息会缓冲不丢失；0=关闭新闻推送）">新闻推送间隔 <input type="number" min="0" max="1440" step="1" id="wb-mon-news-interval" class="wb-input num" style="width:60px;" value="60"> 分</label>
       <span class="small muted">（填 0 = 关闭该类自动推送）</span>
     </div>
+    <div class="small muted" id="wb-mon-last-push"></div>
     <div class="small muted">💡 云端定时任务：交易日 08:50 盘前 / 15:35 收盘自动推「操作指导清单」；开盘时段 09:25–15:05 云端基础调度每 15 分钟唤醒一次，按上方「操作 / 异动 / 新闻」各自间隔独立节流（冷却期间新闻自动缓冲到下次推送窗口不丢失；若需比 15 分钟更细的云端频率可调整 Cloud Scheduler）。</div>
 
     <div class="tbl-wrap">
@@ -2527,7 +2528,25 @@ _WORKBENCH_JS = r"""
     if (mAo) mAo.checked = mCfg.only_on_alert !== false;
     const mHo = document.getElementById('wb-mon-hours-only');
     if (mHo) mHo.checked = mCfg.trading_hours_only !== false;
+    renderMonitorLastPush();
     renderTables();
+  }
+
+  function _fmtHHMM(raw) {
+    if (!raw || typeof raw !== 'string') return '—';
+    return (raw.length >= 16 && (raw[10] === 'T' || raw[10] === ' ')) ? raw.slice(11, 16) : raw.slice(0, 16);
+  }
+
+  function renderMonitorLastPush() {
+    const el = document.getElementById('wb-mon-last-push');
+    if (!el) return;
+    const lp = wbState.monitor_last_push || {};
+    const lr = wbState.monitor_last_run_at || '';
+    if (!lr && !lp.action && !lp.anomaly && !lp.news) {
+      el.textContent = '';
+      return;
+    }
+    el.textContent = `最近自动推送：操作 ${_fmtHHMM(lp.action)} · 异动 ${_fmtHHMM(lp.anomaly)} · 新闻 ${_fmtHHMM(lp.news)}${lr ? '（上次巡检 ' + _fmtHHMM(lr) + '）' : ''}`;
   }
 
   function applyParseResult(data) {

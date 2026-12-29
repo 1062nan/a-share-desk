@@ -541,7 +541,10 @@ def personal_monitor(
         log(json.dumps({
             "ok": res.get("ok"),
             "alerts": len(res.get("alerts") or []),
+            "categories": res.get("triggered_categories") or [],
             "new_news": res.get("new_news_count", 0),
+            "pending_news": res.get("pending_news_count", 0),
+            "push_intervals": res.get("push_intervals"),
             "notify": res.get("notify"),
         }, ensure_ascii=False))
     return res
