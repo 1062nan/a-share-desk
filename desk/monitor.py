@@ -41,9 +41,27 @@ _HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 }
 
+RULE_CATEGORY: dict[str, str] = {
+    "floor_breach": "action",
+    "stop_breach": "action",
+    "close_confirm_exit": "action",
+    "tp1_reached": "action",
+    "exit_rebound_window": "action",
+    "ma20_break": "action",
+    "close_confirm_buy": "action",
+    "intraday_plunge": "anomaly",
+    "intraday_surge": "anomaly",
+    "watch_breakout": "anomaly",
+    "bearish_news": "news",
+    "key_news": "news",
+}
+
 DEFAULT_MONITOR_CONFIG: dict[str, Any] = {
     "enabled": False,
     "interval_minutes": 15,
+    "action_interval_minutes": 30,
+    "anomaly_interval_minutes": 60,
+    "news_interval_minutes": 60,
     "only_on_alert": True,
     "trading_hours_only": True,
     "drop_alert_pct": 0.04,
@@ -80,14 +98,27 @@ def parse_monitor_config(raw: Any) -> dict[str, Any]:
             v = default
         return max(lo, min(hi, v))
 
+    def _cat_int(key: str, fallback: int) -> int:
+        if key not in raw or raw.get(key) is None or raw.get(key) == "":
+            return fallback
+        return int(round(_num(key, fallback, 0, 1440)))
+
     d["enabled"] = bool(raw.get("enabled", d["enabled"]))
     d["interval_minutes"] = int(round(_num("interval_minutes", d["interval_minutes"], 1, 240)))
     d["only_on_alert"] = bool(raw.get("only_on_alert", d["only_on_alert"]))
     d["trading_hours_only"] = bool(raw.get("trading_hours_only", d["trading_hours_only"]))
     d["drop_alert_pct"] = round(_num("drop_alert_pct", d["drop_alert_pct"], 0.01, 0.20), 4)
     d["surge_alert_pct"] = round(_num("surge_alert_pct", d["surge_alert_pct"], 0.01, 0.20), 4)
+    has_legacy_cd = "cooldown_minutes" in raw and raw.get("cooldown_minutes") is not None and raw.get("cooldown_minutes") != ""
     d["cooldown_minutes"] = int(round(_num("cooldown_minutes", d["cooldown_minutes"], 5, 1440)))
     d["include_news"] = bool(raw.get("include_news", d["include_news"]))
+
+    act_fb = d["cooldown_minutes"] if has_legacy_cd else DEFAULT_MONITOR_CONFIG["action_interval_minutes"]
+    ano_fb = d["cooldown_minutes"] if has_legacy_cd else DEFAULT_MONITOR_CONFIG["anomaly_interval_minutes"]
+    news_fb = 0 if raw.get("include_news") is False else (d["cooldown_minutes"] if has_legacy_cd else DEFAULT_MONITOR_CONFIG["news_interval_minutes"])
+    d["action_interval_minutes"] = _cat_int("action_interval_minutes", act_fb)
+    d["anomaly_interval_minutes"] = _cat_int("anomaly_interval_minutes", ano_fb)
+    d["news_interval_minutes"] = _cat_int("news_interval_minutes", news_fb)
     return d
 
 
@@ -478,6 +509,27 @@ def _in_cooldown(
     return True
 
 
+def _category_due(
+    cat: str,
+    interval_min: int,
+    prev_cat_push: dict[str, Any],
+    now_dt: datetime,
+    *,
+    force: bool,
+) -> bool:
+    if force:
+        return True
+    if interval_min <= 0:
+        return False
+    prev_raw = prev_cat_push.get(cat)
+    if not prev_raw:
+        return True
+    prev_ts = _parse_dt(str(prev_raw), now_dt)
+    if prev_ts is None:
+        return True
+    return (now_dt - prev_ts).total_seconds() >= interval_min * 60
+
+
 def evaluate_intraday_alerts(
     rep: dict[str, Any],
     live_quotes: dict[str, dict[str, Any]],
@@ -495,6 +547,7 @@ def evaluate_intraday_alerts(
     state = prev_state if isinstance(prev_state, dict) else {}
     prev_seen_ids = set(str(x) for x in (state.get("seen_news_ids") or []))
     prev_cooldowns = state.get("alert_cooldowns") if isinstance(state.get("alert_cooldowns"), dict) else {}
+    prev_cat_push = state.get("last_push_by_category") if isinstance(state.get("last_push_by_category"), dict) else {}
     prev_prices = state.get("last_prices") if isinstance(state.get("last_prices"), dict) else {}
 
     acc = dict(rep.get("account") or {})
@@ -512,14 +565,34 @@ def evaluate_intraday_alerts(
             day_pnl_est += (px - pre) * int(h.get("qty") or 0)
     acc["day_pnl_est"] = round(day_pnl_est, 2)
 
-    # 新闻去重：例行巡检只报未读新闻；手动 --force / 按钮展示最新 <= 8 条（但仍记录全部 id）
+    cooldown_min = int(mon_cfg.get("cooldown_minutes") or 60)
+
+    def _cfg_int(key: str, fallback: int) -> int:
+        if key not in mon_cfg or mon_cfg.get(key) is None or mon_cfg.get(key) == "":
+            return fallback
+        try:
+            return max(0, int(mon_cfg[key]))
+        except (TypeError, ValueError):
+            return fallback
+
+    cat_intervals = {
+        "action": _cfg_int("action_interval_minutes", cooldown_min),
+        "anomaly": _cfg_int("anomaly_interval_minutes", cooldown_min),
+        "news": _cfg_int("news_interval_minutes", 0 if mon_cfg.get("include_news") is False else cooldown_min),
+    }
+    cat_due = {
+        cat: _category_due(cat, iv, prev_cat_push, dt, force=force)
+        for cat, iv in cat_intervals.items()
+    }
+
+    # 新闻去重：未读新闻仍供止损保护判断（has_bearish_news），但例行新闻推送受新闻间隔控制且不丢缓冲
     unseen_news = [n for n in news_items if str(n.get("id") or "") not in prev_seen_ids]
-    display_news = (news_items[:8] if force else unseen_news[:8])
+    news_should_deliver = force or cat_due["news"]
+    display_news = news_items[:8] if force else (unseen_news[:8] if cat_due["news"] else [])
     news_by_code: dict[str, list[dict[str, Any]]] = {}
     for n in unseen_news:
         news_by_code.setdefault(str(n.get("code") or ""), []).append(n)
 
-    cooldown_min = int(mon_cfg.get("cooldown_minutes") or 60)
     drop_base = float(mon_cfg.get("drop_alert_pct") or 0.04)
     surge_base = float(mon_cfg.get("surge_alert_pct") or 0.04)
 
@@ -538,15 +611,25 @@ def evaluate_intraday_alerts(
         headline: str,
         guidance: str,
         direction: str = "flat",
+        urgent_bypass: bool = False,
     ) -> None:
+        cat = RULE_CATEGORY.get(rule, "action")
+        cat_int = cat_intervals.get(cat, cooldown_min)
+        if not force:
+            if cat_int <= 0:
+                return
+            if (not cat_due.get(cat, True)) and (not urgent_bypass):
+                return
         key = f"{code}:{rule}"
         cur_px = float(price or 0.0)
-        if _in_cooldown(key, cur_px, direction, prev_cooldowns, cooldown_min, dt, force=force):
+        eff_cd = cat_int if cat_int > 0 else cooldown_min
+        if _in_cooldown(key, cur_px, direction, prev_cooldowns, eff_cd, dt, force=force):
             return
         next_cooldowns[key] = {"ts": dt.isoformat(timespec="seconds"), "price": cur_px}
         alerts.append({
             "code": code,
             "rule": rule,
+            "category": cat,
             "level": level,
             "name": name,
             "price": price,
@@ -569,6 +652,7 @@ def evaluate_intraday_alerts(
             headline=f"触及 15% 硬地板（¥{eq:,.0f} ≤ ¥{fl:,.0f}）",
             guidance="立即暂停所有新开仓；优先按清单清退弱势仓与碎仓，将总权益拉回安全缓冲上方。",
             direction="down",
+            urgent_bypass=True,
         )
 
     hm = dt.hour * 100 + dt.minute
@@ -743,6 +827,7 @@ def evaluate_intraday_alerts(
                     headline=f"跌破{stop_src} {breach_lvl:.2f}{cancel_note}",
                     guidance=f"{confirm_tag}现价 {px:.2f} 已穿破锚定防线 {breach_lvl:.2f}（{stop_src}），按纪律卖出 {sq:,} 股，绝不扛单。",
                     direction="down",
+                    urgent_bypass=thesis_broken,
                 )
 
         # 2b. 趋势仓触及 2R 减半止盈
@@ -946,7 +1031,20 @@ def evaluate_intraday_alerts(
     alerts.sort(key=lambda a: (level_rank.get(a["level"], 9), a["code"]))
     holdings_snapshot.sort(key=lambda s: (not s["is_priority_exit"], s["priority"], -s["mv"]))
 
-    all_seen_list = list(dict.fromkeys([*(state.get("seen_news_ids") or []), *(str(n.get("id") or "") for n in news_items)]))
+    ts_now_iso = dt.isoformat(timespec="seconds")
+    next_cat_push = dict(prev_cat_push)
+    if any(a.get("category") == "action" for a in alerts):
+        next_cat_push["action"] = ts_now_iso
+    if any(a.get("category") == "anomaly" for a in alerts):
+        next_cat_push["anomaly"] = ts_now_iso
+    if any(a.get("category") == "news" for a in alerts) or len(display_news) > 0:
+        next_cat_push["news"] = ts_now_iso
+
+    if news_should_deliver:
+        all_seen_list = list(dict.fromkeys([*(state.get("seen_news_ids") or []), *(str(n.get("id") or "") for n in news_items)]))
+    else:
+        all_seen_list = list(state.get("seen_news_ids") or [])
+
     # 清理超期冷却项，避免 state 无限膨胀
     fresh_cooldowns: dict[str, Any] = {}
     for k, rec in next_cooldowns.items():
@@ -957,16 +1055,18 @@ def evaluate_intraday_alerts(
             fresh_cooldowns[k] = rec
 
     next_state = {
-        "last_run_at": dt.isoformat(timespec="seconds"),
+        "last_run_at": ts_now_iso,
         "seen_news_ids": all_seen_list[-400:],
         "alert_cooldowns": fresh_cooldowns,
+        "last_push_by_category": next_cat_push,
         "last_prices": next_prices,
     }
 
     return {
         "ok": True,
-        "timestamp": dt.isoformat(timespec="seconds"),
+        "timestamp": ts_now_iso,
         "interval_minutes": int(mon_cfg.get("interval_minutes") or 15),
+        "push_intervals": cat_intervals,
         "forced": bool(force),
         "mode": rep.get("mode"),
         "account": acc,
@@ -974,7 +1074,8 @@ def evaluate_intraday_alerts(
         "broad_selloff": broad_selloff,
         "alerts": alerts,
         "news": display_news,
-        "new_news_count": len(unseen_news),
+        "new_news_count": len(unseen_news) if news_should_deliver else 0,
+        "pending_news_count": 0 if news_should_deliver else len(unseen_news),
         "total_news_fetched": len(news_items),
         "holdings_snapshot": holdings_snapshot,
         "watchlist_snapshot": watchlist_snapshot,
@@ -1098,7 +1199,7 @@ def run_monitor_cycle(
             or str((cfg.get("notify") or {}).get("wecom_webhook") or "").strip()
             or os.environ.get("WECOM_WEBHOOK_URL", "").strip()
         )
-        has_trigger = len(eval_out["alerts"]) > 0 or int(eval_out["new_news_count"]) > 0
+        has_trigger = len(eval_out["alerts"]) > 0 or len(eval_out["news"]) > 0
         should_push = bool(push and eff_webhook and (force or (not mon_cfg["only_on_alert"]) or has_trigger))
 
         notify_res: dict[str, Any] = {"sent": False}
@@ -1161,7 +1262,19 @@ def main() -> None:
                     print(ch)
         if run_once:
             break
-        interval_min = a.interval if a.interval > 0 else int((res.get("monitor_config") or {}).get("interval_minutes") or 15)
+        if a.interval > 0:
+            interval_min = a.interval
+        else:
+            mc = res.get("monitor_config") or {}
+            cands = [
+                int(mc.get("interval_minutes") or 15),
+                *[
+                    int(mc[k])
+                    for k in ("action_interval_minutes", "anomaly_interval_minutes", "news_interval_minutes")
+                    if mc.get(k) is not None and int(mc[k]) > 0
+                ],
+            ]
+            interval_min = min(cands)
         time.sleep(max(1, interval_min) * 60)
 
 

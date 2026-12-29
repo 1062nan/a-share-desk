@@ -816,7 +816,20 @@ def start_monitor_thread(srv: DeskServer) -> threading.Thread:
                     m_cfg = monitor.parse_monitor_config(cfg.get("monitor"))
                     if m_cfg["enabled"]:
                         now_mono = time.monotonic()
-                        if last_tick == 0.0 or (now_mono - last_tick) >= m_cfg["interval_minutes"] * 60:
+                        poll_candidates = [
+                            m_cfg["interval_minutes"],
+                            *[
+                                v
+                                for v in (
+                                    m_cfg.get("action_interval_minutes", 0),
+                                    m_cfg.get("anomaly_interval_minutes", 0),
+                                    m_cfg.get("news_interval_minutes", 0),
+                                )
+                                if v > 0
+                            ],
+                        ]
+                        poll_min = max(1, min(poll_candidates))
+                        if last_tick == 0.0 or (now_mono - last_tick) >= poll_min * 60:
                             last_tick = now_mono
                             res = monitor.run_monitor_cycle(
                                 state_dir=srv.state_dir,

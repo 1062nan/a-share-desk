@@ -401,7 +401,19 @@ def format_monitor_wecom_markdown(monitor_res: dict[str, Any], max_bytes: int = 
                 )
 
     lines.append("")
-    lines.append(f"<font color=\"comment\">⏱ 每 {interval_min} 分钟巡检｜仅研究与人工确认参考，绝不自动下单。</font>")
+    pi = monitor_res.get("push_intervals")
+    if isinstance(pi, dict):
+        def _fmt_pi(val: Any) -> str:
+            try:
+                iv = int(val)
+            except (TypeError, ValueError):
+                return "—"
+            return "关" if iv <= 0 else f"{iv}m"
+        lines.append(
+            f"<font color=\"comment\">⏱ 推送间隔：操作 {_fmt_pi(pi.get('action'))} · 异动 {_fmt_pi(pi.get('anomaly'))} · 新闻 {_fmt_pi(pi.get('news'))}｜仅研究与人工确认参考，绝不自动下单。</font>"
+        )
+    else:
+        lines.append(f"<font color=\"comment\">⏱ 每 {interval_min} 分钟巡检｜仅研究与人工确认参考，绝不自动下单。</font>")
     return _split_chunks(lines, title_line, max_bytes=max_bytes)
 
 

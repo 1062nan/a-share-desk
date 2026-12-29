@@ -291,14 +291,144 @@ def _offline_indices(data_dir: Path) -> dict[str, Any]:
     return out
 
 
+def _read_calendar_dates(data_dir: Path) -> list[str]:
+    cal_f = Path(data_dir) / "calendar.csv"
+    if not cal_f.exists():
+        return []
+    try:
+        vals = pd.read_csv(cal_f, usecols=["trade_date"], dtype=str)["trade_date"].dropna().tolist()
+        return sorted({str(v).strip()[:10] for v in vals if str(v).strip()[:10]})
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def is_trading_day(data_dir: Path, day_str: str) -> bool:
+    ds = str(day_str or "")[:10]
+    cal = _read_calendar_dates(data_dir)
+    if cal and cal[0] <= ds <= cal[-1]:
+        return ds in set(cal)
+    try:
+        return date.fromisoformat(ds).weekday() < 5
+    except ValueError:
+        return False
+
+
+def expected_latest_close_date(data_dir: Path, now_dt: datetime | None = None) -> str:
+    dt = now_dt.astimezone(TZ) if (now_dt and now_dt.tzinfo) else (
+        now_dt.replace(tzinfo=TZ) if now_dt else datetime.now(TZ)
+    )
+    today = dt.strftime("%Y-%m-%d")
+    hm = dt.hour * 100 + dt.minute
+    if is_trading_day(data_dir, today) and hm >= 1530:
+        return today
+    cal = _read_calendar_dates(data_dir)
+    if cal and cal[0] < today <= cal[-1]:
+        earlier = [d for d in cal if d < today]
+        if earlier:
+            return earlier[-1]
+    d = dt.date() - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.isoformat()
+
+
+def _csv_last_date(path: Path) -> str:
+    p = Path(path)
+    if not p.exists():
+        return ""
+    try:
+        with p.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            if size <= 0:
+                return ""
+            f.seek(max(0, size - 4096))
+            chunk = f.read().decode("utf-8", errors="ignore")
+        for line in reversed(chunk.splitlines()):
+            s = line.strip()
+            if not s:
+                continue
+            head = s.split(",", 1)[0].strip().strip('"')[:10]
+            if len(head) == 10 and head[4] == "-" and head[7] == "-":
+                try:
+                    date.fromisoformat(head)
+                    return head
+                except ValueError:
+                    continue
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
+def resolve_plan_dates(
+    data_dir: Path,
+    csv_as_of: str,
+    *,
+    live: bool,
+    now_dt: datetime | None = None,
+) -> dict[str, str]:
+    if not live:
+        nxt = next_trading_date(data_dir, csv_as_of)
+        return {
+            "as_of_date": csv_as_of,
+            "plan_date": nxt,
+            "next_trade_date": nxt,
+            "date_phase": "after_close",
+            "header_date_text": f"下一交易日: {nxt}",
+            "plan_title": f"次日操作指导清单（{nxt} 开盘前确认 · 人工在券商 APP 下单）",
+            "plan_md_title": f"# 次日操作指导清单（{nxt}）",
+        }
+    dt = now_dt.astimezone(TZ) if (now_dt and now_dt.tzinfo) else (
+        now_dt.replace(tzinfo=TZ) if now_dt else datetime.now(TZ)
+    )
+    today = dt.strftime("%Y-%m-%d")
+    hm = dt.hour * 100 + dt.minute
+    is_tday = is_trading_day(data_dir, today)
+    if is_tday and hm < 930:
+        return {
+            "as_of_date": csv_as_of,
+            "plan_date": today,
+            "next_trade_date": today,
+            "date_phase": "premarket",
+            "header_date_text": f"今日交易日(盘前): {today} · 日线截至: {csv_as_of}",
+            "plan_title": f"今日操作指导清单（{today} 开盘前确认 · 人工在券商 APP 下单）",
+            "plan_md_title": f"# 今日操作指导清单（{today} 开盘前）",
+        }
+    if is_tday and hm < 1505:
+        nxt = next_trading_date(data_dir, today)
+        return {
+            "as_of_date": csv_as_of,
+            "plan_date": today,
+            "next_trade_date": nxt,
+            "date_phase": "intraday",
+            "header_date_text": f"当前交易日: {today} · 下一交易日: {nxt} · 日线截至: {csv_as_of}",
+            "plan_title": f"今日盘中操作指导清单（{today} 实时参考 · 人工在券商 APP 下单）",
+            "plan_md_title": f"# 今日盘中操作指导清单（{today} 实时）",
+        }
+    ref = max(csv_as_of, today) if csv_as_of else today
+    nxt = next_trading_date(data_dir, ref)
+    return {
+        "as_of_date": csv_as_of,
+        "plan_date": nxt,
+        "next_trade_date": nxt,
+        "date_phase": "after_close",
+        "header_date_text": f"下一交易日: {nxt} · 日线截至: {csv_as_of}",
+        "plan_title": f"次日操作指导清单（{nxt} 开盘前确认 · 人工在券商 APP 下单）",
+        "plan_md_title": f"# 次日操作指导清单（{nxt}）",
+    }
+
+
 def ensure_personal_data(
     cfg: dict[str, Any],
     data_dir: Path = DEFAULT_DATA,
     start: str = "2020-01-01",
     refresh_existing: bool = False,
     workers: int = 4,
+    *,
+    auto_refresh_stale: bool = False,
+    now_dt: datetime | None = None,
 ) -> dict[str, Any]:
-    """仅补全个人持仓与自选股所需的日线 CSV 与四大基准指数；全齐全且未要求强刷时零网络请求。"""
+    """仅补全个人持仓与自选股所需的日线 CSV 与四大基准指数；全齐全且未过期/未强刷时零网络请求。"""
     target = Path(data_dir)
     codes = sorted({
         str(x["code"]).strip().zfill(6)
@@ -307,23 +437,54 @@ def ensure_personal_data(
     })
     cal_ok = (target / "calendar.csv").exists()
     bench_ok = all((target / f"bench_{c}.csv").exists() for c in ("000300", "000905", "399006", "000688"))
-    missing_codes = [c for c in codes if refresh_existing or not (target / "daily" / f"{c}.csv").exists()]
+    dt_now = now_dt.astimezone(TZ) if (now_dt and now_dt.tzinfo) else (
+        now_dt.replace(tzinfo=TZ) if now_dt else datetime.now(TZ)
+    )
+    need_cal = refresh_existing or (not cal_ok)
+    need_bench = refresh_existing or (not bench_ok)
+    exp_close = ""
+    if auto_refresh_stale:
+        today_s = dt_now.strftime("%Y-%m-%d")
+        exp_close = expected_latest_close_date(target, now_dt=dt_now)
+        cal_dates = _read_calendar_dates(target)
+        if (not cal_dates) or (cal_dates[-1] < today_s):
+            need_cal = True
+        if any(_csv_last_date(target / f"bench_{c}.csv") < exp_close for c in ("000300", "000905", "399006", "000688")):
+            need_bench = True
+        missing_codes = [
+            c for c in codes
+            if refresh_existing
+            or not (target / "daily" / f"{c}.csv").exists()
+            or (_csv_last_date(target / "daily" / f"{c}.csv") < exp_close)
+        ]
+    else:
+        missing_codes = [c for c in codes if refresh_existing or not (target / "daily" / f"{c}.csv").exists()]
     skipped = [c for c in codes if c not in missing_codes]
 
-    if not (refresh_existing or not cal_ok or not bench_ok or missing_codes):
+    if not (need_cal or need_bench or missing_codes):
         return {"fetched": [], "skipped": skipped, "errors": []}
 
     from data import fetch as data_fetch
 
     fetched: list[str] = []
     errors: list[dict[str, str]] = []
-    if refresh_existing or not cal_ok:
-        data_fetch.fetch_calendar(target)
-    if refresh_existing or not bench_ok:
-        data_fetch.fetch_benchmarks(target)
+    if need_cal:
+        try:
+            data_fetch.fetch_calendar(target)
+        except Exception as exc:  # noqa: BLE001
+            if not cal_ok:
+                raise
+            errors.append({"code": "calendar", "error": repr(exc)[:180]})
+    if need_bench:
+        try:
+            data_fetch.fetch_benchmarks(target)
+        except Exception as exc:  # noqa: BLE001
+            if not bench_ok:
+                raise
+            errors.append({"code": "benchmarks", "error": repr(exc)[:180]})
 
     if missing_codes:
-        end_str = datetime.now(TZ).strftime("%Y-%m-%d")
+        end_str = dt_now.strftime("%Y-%m-%d")
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(missing_codes)))) as ex:
             futs = {
                 ex.submit(data_fetch.fetch_one, c, start, end_str, False, target): c
@@ -406,6 +567,7 @@ def analyze_personal(
     *,
     state_dir: Path | None = None,
     fundamentals: dict[str, Any] | None = None,
+    now_dt: datetime | None = None,
 ) -> dict[str, Any]:
     limits = parse_limits(cfg.get("limits"))
     cash = float(cfg.get("cash", 0.0))
@@ -772,7 +934,9 @@ def analyze_personal(
     tot_2atr_pct = round(tot_2atr / equity, 4) if equity > 0 else 0.0
     as_of_dates = [r["as_of"] for r in holding_rows + watch_rows if r.get("as_of")]
     as_of_date = max(as_of_dates) if as_of_dates else datetime.now(TZ).strftime("%Y-%m-%d")
-    nxt_date = next_trading_date(data_dir, as_of_date)
+    date_info = resolve_plan_dates(data_dir, as_of_date, live=live, now_dt=now_dt)
+    nxt_date = date_info["next_trade_date"]
+    plan_date = date_info["plan_date"]
 
     fund_summary = None
     if isinstance(fund_snap, dict):
@@ -793,7 +957,12 @@ def analyze_personal(
         "title": cfg.get("title") or "聚焦板块与持仓风控盯盘台",
         "generated_at": datetime.now(TZ).isoformat(timespec="seconds"),
         "as_of_date": as_of_date,
+        "plan_date": plan_date,
         "next_trade_date": nxt_date,
+        "date_phase": date_info["date_phase"],
+        "header_date_text": date_info["header_date_text"],
+        "plan_title": date_info["plan_title"],
+        "plan_md_title": date_info["plan_md_title"],
         "mode": "live_quotes" if quote_ok else "csv_close",
         "indices": indices,
         "bench_weak": bench_weak,
@@ -825,7 +994,7 @@ def analyze_personal(
         "watchlist": watch_rows,
         "redundant_pairs": redundant_pairs,
     }
-    rep["next_day_plan"] = build_next_day_plan(rep, limits, nxt_date)
+    rep["next_day_plan"] = build_next_day_plan(rep, limits, plan_date)
     return rep
 
 
@@ -1024,7 +1193,12 @@ def save_and_rebuild_personal(
 
     data_path = Path(data_dir)
     rep_path = Path(reports_dir)
-    fetch_res = ensure_personal_data(clean_cfg, data_dir=data_path, refresh_existing=refresh_history)
+    fetch_res = ensure_personal_data(
+        clean_cfg,
+        data_dir=data_path,
+        refresh_existing=refresh_history,
+        auto_refresh_stale=bool(live),
+    )
 
     missing_after = [
         x["code"]
@@ -1925,7 +2099,7 @@ def render_action_plan_md(rep: dict[str, Any]) -> str:
     plan = rep.get("next_day_plan") or {}
     after = plan.get("after_priority_1_2") or {}
     lines = [
-        f"# 次日操作指导清单（{plan.get('for_date', '—')}）",
+        str(rep.get("plan_md_title") or f"# 次日操作指导清单（{plan.get('for_date', '—')}）"),
         "",
         f"> 生成时间：{rep.get('generated_at')} ｜ 模式：{rep.get('mode')} ｜ **人工确认后在券商 APP 执行，本系统不自动下单**",
         "",
@@ -2119,11 +2293,17 @@ _WORKBENCH_HTML = r"""
     </div>
     <div class="wb-row">
       <label class="small muted"><input type="checkbox" id="wb-mon-enabled"> 开启盘中行情+新闻自动监控</label>
-      <label class="small muted">每 <input type="number" min="1" max="240" step="1" id="wb-mon-interval" class="wb-input num" style="width:56px;" value="15"> 分钟</label>
+      <label class="small muted" title="本地/Cloud Shell 后台轮询基础周期">本地巡检 <input type="number" min="1" max="240" step="1" id="wb-mon-interval" class="wb-input num" style="width:54px;" value="15"> 分</label>
       <label class="small muted"><input type="checkbox" id="wb-mon-alert-only" checked> 仅触发提醒/新消息时推送（免打扰）</label>
       <label class="small muted"><input type="checkbox" id="wb-mon-hours-only" checked> 仅A股交易时段(09:25-15:05)</label>
     </div>
-    <div class="small muted">💡 云端定时任务：交易日 08:50 盘前 / 15:35 收盘自动推「操作指导清单」；开盘时段 09:25–15:05 每 15 分钟自动巡检行情与公告/新闻，触发止损/急跌/卖窗或新消息时自动推企微。</div>
+    <div class="wb-row">
+      <label class="small muted" title="止损破位、触地板、尾盘确认买卖、反抽卖窗、2R止盈等操作类提醒的推送间隔（0=关闭自动推送）">操作推送间隔 <input type="number" min="0" max="1440" step="1" id="wb-mon-action-interval" class="wb-input num" style="width:60px;" value="30"> 分</label>
+      <label class="small muted" title="盘中急跌/崩盘、强势突破、自选走强等异动提醒的推送间隔（0=关闭自动推送）">异动推送间隔 <input type="number" min="0" max="1440" step="1" id="wb-mon-anomaly-interval" class="wb-input num" style="width:60px;" value="60"> 分</label>
+      <label class="small muted" title="个股公告、利空/利好新闻资讯的汇总推送间隔（冷却期间新消息会缓冲不丢失；0=关闭新闻推送）">新闻推送间隔 <input type="number" min="0" max="1440" step="1" id="wb-mon-news-interval" class="wb-input num" style="width:60px;" value="60"> 分</label>
+      <span class="small muted">（填 0 = 关闭该类自动推送）</span>
+    </div>
+    <div class="small muted">💡 云端定时任务：交易日 08:50 盘前 / 15:35 收盘自动推「操作指导清单」；开盘时段 09:25–15:05 云端基础调度每 15 分钟唤醒一次，按上方「操作 / 异动 / 新闻」各自间隔独立节流（冷却期间新闻自动缓冲到下次推送窗口不丢失；若需比 15 分钟更细的云端频率可调整 Cloud Scheduler）。</div>
 
     <div class="tbl-wrap">
       <table>
@@ -2337,6 +2517,12 @@ _WORKBENCH_JS = r"""
     if (mEn) mEn.checked = Boolean(mCfg.enabled);
     const mInt = document.getElementById('wb-mon-interval');
     if (mInt) mInt.value = mCfg.interval_minutes != null ? mCfg.interval_minutes : 15;
+    const mAct = document.getElementById('wb-mon-action-interval');
+    if (mAct) mAct.value = mCfg.action_interval_minutes != null ? mCfg.action_interval_minutes : 30;
+    const mAno = document.getElementById('wb-mon-anomaly-interval');
+    if (mAno) mAno.value = mCfg.anomaly_interval_minutes != null ? mCfg.anomaly_interval_minutes : 60;
+    const mNews = document.getElementById('wb-mon-news-interval');
+    if (mNews) mNews.value = mCfg.news_interval_minutes != null ? mCfg.news_interval_minutes : 60;
     const mAo = document.getElementById('wb-mon-alert-only');
     if (mAo) mAo.checked = mCfg.only_on_alert !== false;
     const mHo = document.getElementById('wb-mon-hours-only');
@@ -2471,8 +2657,17 @@ _WORKBENCH_JS = r"""
     const wecomUrl = (document.getElementById('wb-wecom-url')?.value || '').trim();
     const wecomAuto = Boolean(document.getElementById('wb-wecom-auto')?.checked);
     const monPrev = (wbState.config && wbState.config.monitor) || wbState.monitor_config || {};
+    const _readIntZeroOk = (id, fallback) => {
+      const el = document.getElementById(id);
+      if (!el || String(el.value).trim() === '') return fallback;
+      const n = Number(el.value);
+      return Number.isFinite(n) ? Math.max(0, Math.round(n)) : fallback;
+    };
     const monEnabled = Boolean(document.getElementById('wb-mon-enabled')?.checked);
     const monInterval = Number(document.getElementById('wb-mon-interval')?.value || monPrev.interval_minutes || 15);
+    const monActionInt = _readIntZeroOk('wb-mon-action-interval', monPrev.action_interval_minutes != null ? monPrev.action_interval_minutes : 30);
+    const monAnomalyInt = _readIntZeroOk('wb-mon-anomaly-interval', monPrev.anomaly_interval_minutes != null ? monPrev.anomaly_interval_minutes : 60);
+    const monNewsInt = _readIntZeroOk('wb-mon-news-interval', monPrev.news_interval_minutes != null ? monPrev.news_interval_minutes : 60);
     const monAlertOnly = document.getElementById('wb-mon-alert-only') ? Boolean(document.getElementById('wb-mon-alert-only').checked) : (monPrev.only_on_alert !== false);
     const monHoursOnly = document.getElementById('wb-mon-hours-only') ? Boolean(document.getElementById('wb-mon-hours-only').checked) : (monPrev.trading_hours_only !== false);
 
@@ -2490,7 +2685,17 @@ _WORKBENCH_JS = r"""
         }),
         watchlist: wbWatchlist.map(w => ({ code: String(w.code || '').trim(), name: String(w.name || '').trim(), sector: String(w.sector || '自选').trim() })),
         notify: { wecom_webhook: wecomUrl, auto_push: wecomAuto },
-        monitor: { ...monPrev, enabled: monEnabled, interval_minutes: monInterval, only_on_alert: monAlertOnly, trading_hours_only: monHoursOnly, include_news: monPrev.include_news !== false },
+        monitor: {
+          ...monPrev,
+          enabled: monEnabled,
+          interval_minutes: monInterval,
+          action_interval_minutes: monActionInt,
+          anomaly_interval_minutes: monAnomalyInt,
+          news_interval_minutes: monNewsInt,
+          only_on_alert: monAlertOnly,
+          trading_hours_only: monHoursOnly,
+          include_news: monNewsInt > 0,
+        },
       },
       refresh_history: refreshHist,
       reset_baseline: resetBase,
@@ -3017,12 +3222,12 @@ ul {{ margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:12px; }}
           <a id="wb-logout-link" class="wb-btn" href="/logout" style="display:none;">🔒 退出</a>
         </div>
       </div>
-      <div class="small muted mono"><span id="wb-ver-badge" class="tag mono muted" style="display:none;margin-right:6px;"></span>下一交易日: {_esc(rep.get('next_trade_date'))} · 模式: {_esc(rep.get('mode'))} · {_esc(rep.get('generated_at'))}</div>
+      <div class="small muted mono"><span id="wb-ver-badge" class="tag mono muted" style="display:none;margin-right:6px;"></span>{_esc(rep.get('header_date_text') or f"下一交易日: {rep.get('next_trade_date')}")} · 模式: {_esc(rep.get('mode'))} · {_esc(rep.get('generated_at'))}</div>
     </div>
   </header>
   {banner}
   <section class="panel">
-    <h2>次日操作指导清单（{_esc(plan.get('for_date'))} 开盘前确认 · 人工在券商 APP 下单）</h2>
+    <h2>{_esc(rep.get('plan_title') or f"次日操作指导清单（{plan.get('for_date')} 开盘前确认 · 人工在券商 APP 下单）")}</h2>
     <div class="headline-box">⚡ <strong>今日一句话结论：</strong>{_esc(plan.get('headline') or plan.get('summary'))}</div>
     <div class="preview-box">
       <span><strong>执行 P1+P2 后预演：</strong>持仓 {acc.get('holdings_count')} 只 → <strong>{after.get('holdings_count')} 只</strong></span>

@@ -2826,4 +2826,228 @@ def test_monitor_midday_gate_snapshot_consistency_and_fundamentals_wiring(tmp_pa
     assert seen["fundamentals"] == fake_snap
 
 
+def test_live_trading_date_resolution_and_stale_csv_refresh(tmp_path, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from desk import personal
+    from data import fetch as data_fetch
+
+    tz = ZoneInfo("Asia/Shanghai")
+    data_dir = tmp_path / "data"
+    daily_dir = data_dir / "daily"
+    daily_dir.mkdir(parents=True)
+
+    cal_dates = [
+        "2026-12-23", "2026-12-24", "2026-12-25",
+        "2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31",
+    ]
+    pd.DataFrame({"trade_date": cal_dates}).to_csv(data_dir / "calendar.csv", index=False)
+
+    idx = pd.bdate_range("2026-07-06", end="2026-12-25")
+    closes = [100.0 + i * 0.1 for i in range(len(idx))]
+    df_stale = pd.DataFrame({
+        "date": idx.strftime("%Y-%m-%d"),
+        "open": closes, "high": [c + 1.0 for c in closes], "low": [c - 1.0 for c in closes],
+        "close": closes, "volume": [100000] * len(closes), "hfq_factor": [1.0] * len(closes),
+    })
+    df_stale.to_csv(daily_dir / "600081.csv", index=False)
+    for bc in ("000300", "000905", "399006", "000688"):
+        df_stale.to_csv(data_dir / f"bench_{bc}.csv", index=False)
+
+    # 1. 盘中 2026-12-29 09:45（日线仍停留在 2026-12-25）：绝不能显示“下一交易日: 2026-12-28”
+    d_intra = personal.resolve_plan_dates(data_dir, "2026-12-25", live=True, now_dt=datetime(2026, 12, 29, 9, 45, tzinfo=tz))
+    assert d_intra["plan_date"] == "2026-12-29"
+    assert d_intra["next_trade_date"] == "2026-12-30"
+    assert d_intra["date_phase"] == "intraday"
+    assert "当前交易日: 2026-12-29 · 下一交易日: 2026-12-30" in d_intra["header_date_text"]
+    assert "下一交易日: 2026-12-28" not in d_intra["header_date_text"]
+
+    # 2. 盘前 08:50
+    d_pre = personal.resolve_plan_dates(data_dir, "2026-12-25", live=True, now_dt=datetime(2026, 12, 29, 8, 50, tzinfo=tz))
+    assert d_pre["plan_date"] == "2026-12-29" and d_pre["next_trade_date"] == "2026-12-29" and d_pre["date_phase"] == "premarket"
+
+    # 3. 盘后 15:35
+    d_after = personal.resolve_plan_dates(data_dir, "2026-12-29", live=True, now_dt=datetime(2026, 12, 29, 15, 35, tzinfo=tz))
+    assert d_after["plan_date"] == "2026-12-30" and d_after["next_trade_date"] == "2026-12-30" and d_after["date_phase"] == "after_close"
+
+    # 4. 周末 2026-12-27
+    d_wknd = personal.resolve_plan_dates(data_dir, "2026-12-25", live=True, now_dt=datetime(2026, 12, 27, 11, 0, tzinfo=tz))
+    assert d_wknd["plan_date"] == "2026-12-28" and d_wknd["next_trade_date"] == "2026-12-28" and d_wknd["date_phase"] == "after_close"
+
+    # 5. 离线 live=False：维持基于 CSV 的 next_trading_date
+    d_off = personal.resolve_plan_dates(data_dir, "2026-12-25", live=False, now_dt=datetime(2026, 12, 29, 9, 45, tzinfo=tz))
+    assert d_off["plan_date"] == "2026-12-28" and d_off["next_trade_date"] == "2026-12-28"
+
+    # 6. analyze_personal(live=True, now_dt=...) 与 render_html/md 输出正确日期
+    cfg = {
+        "cash": 50000.0,
+        "limits": {"max_further_drawdown": 0.15, "target_max_positions": 3},
+        "holdings": [{"code": "600081", "name": "测试日期股", "sector": "板块A", "qty": 1000, "cost": 100.0}],
+        "watchlist": [],
+    }
+    fake_q = {"600081": {"name": "测试日期股", "price": 112.0, "preclose": 111.0, "chg_pct": 0.009}}
+    rep = personal.analyze_personal(
+        cfg, data_dir=data_dir, live=True, _cached_quotes=(fake_q, {}, True),
+        now_dt=datetime(2026, 12, 29, 9, 45, tzinfo=tz),
+    )
+    assert rep["plan_date"] == "2026-12-29" and rep["next_trade_date"] == "2026-12-30"
+    html_out = personal.render_html(rep)
+    md_out = personal.render_action_plan_md(rep)
+    assert "当前交易日: 2026-12-29 · 下一交易日: 2026-12-30" in html_out
+    assert "下一交易日: 2026-12-28" not in html_out
+    assert "今日盘中操作指导清单（2026-12-29 实时" in html_out
+    assert "# 今日盘中操作指导清单（2026-12-29 实时）" in md_out
+    assert "wb-mon-action-interval" in html_out and "wb-mon-anomaly-interval" in html_out and "wb-mon-news-interval" in html_out
+
+    # 7. ensure_personal_data(auto_refresh_stale=True)：2026-12-25 在 2026-12-29 09:45 触发补拉；若已到 2026-12-28 则零请求
+    calls = {"cal": 0, "bench": 0, "codes": []}
+    monkeypatch.setattr(data_fetch, "fetch_calendar", lambda target: calls.__setitem__("cal", calls["cal"] + 1))
+    monkeypatch.setattr(data_fetch, "fetch_benchmarks", lambda target: calls.__setitem__("bench", calls["bench"] + 1))
+    def _fake_one(code, start, end, skip, target):
+        calls["codes"].append(code)
+        return {"status": "ok"}
+    monkeypatch.setattr(data_fetch, "fetch_one", _fake_one)
+
+    res_stale = personal.ensure_personal_data(cfg, data_dir=data_dir, auto_refresh_stale=True, now_dt=datetime(2026, 12, 29, 9, 45, tzinfo=tz))
+    assert calls["bench"] == 1 and calls["codes"] == ["600081"] and res_stale["fetched"] == ["600081"]
+
+    # 更新至 2026-12-28 后再次调用应零网络请求
+    idx_fresh = pd.bdate_range("2026-07-06", end="2026-12-28")
+    cl_fresh = [100.0 + i * 0.1 for i in range(len(idx_fresh))]
+    df_fresh = pd.DataFrame({
+        "date": idx_fresh.strftime("%Y-%m-%d"),
+        "open": cl_fresh, "high": [c + 1.0 for c in cl_fresh], "low": [c - 1.0 for c in cl_fresh],
+        "close": cl_fresh, "volume": [100000] * len(cl_fresh), "hfq_factor": [1.0] * len(cl_fresh),
+    })
+    df_fresh.to_csv(daily_dir / "600081.csv", index=False)
+    for bc in ("000300", "000905", "399006", "000688"):
+        df_fresh.to_csv(data_dir / f"bench_{bc}.csv", index=False)
+    calls = {"cal": 0, "bench": 0, "codes": []}
+    res_fresh = personal.ensure_personal_data(cfg, data_dir=data_dir, auto_refresh_stale=True, now_dt=datetime(2026, 12, 29, 9, 45, tzinfo=tz))
+    assert calls["cal"] == 0 and calls["bench"] == 0 and calls["codes"] == [] and res_fresh["fetched"] == []
+
+
+def test_separate_monitor_push_intervals_buffering_and_disable(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from desk import monitor, notify, personal
+
+    tz = ZoneInfo("Asia/Shanghai")
+
+    # 1. parse_monitor_config 兼容旧 cooldown_minutes 并保留 0
+    mc_legacy = monitor.parse_monitor_config({"enabled": True, "cooldown_minutes": 45})
+    assert mc_legacy["action_interval_minutes"] == 45
+    assert mc_legacy["anomaly_interval_minutes"] == 45
+    assert mc_legacy["news_interval_minutes"] == 45
+
+    mc_zero = monitor.parse_monitor_config({
+        "enabled": True,
+        "action_interval_minutes": 15,
+        "anomaly_interval_minutes": 60,
+        "news_interval_minutes": 0,
+    })
+    assert mc_zero["action_interval_minutes"] == 15
+    assert mc_zero["anomaly_interval_minutes"] == 60
+    assert mc_zero["news_interval_minutes"] == 0
+
+    # 保存后再读回必须保留 0
+    data_dir = tmp_path / "data"
+    daily_dir = data_dir / "daily"
+    daily_dir.mkdir(parents=True)
+    idx = pd.bdate_range("2026-07-06", end="2026-12-28")
+    cl = [20.0] * len(idx)
+    pd.DataFrame({
+        "date": idx.strftime("%Y-%m-%d"), "open": cl, "high": [21.0] * len(idx),
+        "low": [19.0] * len(idx), "close": cl, "volume": [100000] * len(idx), "hfq_factor": [1.0] * len(idx),
+    }).to_csv(daily_dir / "600082.csv", index=False)
+    for bc in ("000300", "000905", "399006", "000688"):
+        pd.DataFrame({"date": idx.strftime("%Y-%m-%d"), "open": cl, "high": [21.0] * len(idx), "low": [19.0] * len(idx), "close": cl, "volume": [100000] * len(idx)}).to_csv(data_dir / f"bench_{bc}.csv", index=False)
+    pd.DataFrame({"trade_date": idx.strftime("%Y-%m-%d")}).to_csv(data_dir / "calendar.csv", index=False)
+
+    saved = personal.save_and_rebuild_personal(
+        {
+            "cash": 50000.0,
+            "holdings": [{"code": "600082", "name": "测试间隔股", "sector": "板块A", "qty": 1000, "cost": 20.0}],
+            "watchlist": [],
+            "monitor": mc_zero,
+        },
+        state_dir=tmp_path / "state",
+        data_dir=data_dir,
+        reports_dir=tmp_path / "reports",
+        live=False,
+        refresh_history=False,
+        send_notify=False,
+    )
+    assert saved["config"]["monitor"]["news_interval_minutes"] == 0
+    assert saved["config"]["monitor"]["action_interval_minutes"] == 15
+
+    # 2. 独立间隔触发 + 新闻缓冲不丢失
+    mon_cfg = monitor.parse_monitor_config({
+        "enabled": True,
+        "interval_minutes": 15,
+        "action_interval_minutes": 15,
+        "anomaly_interval_minutes": 60,
+        "news_interval_minutes": 120,
+    })
+    rep = {
+        "mode": "live_quotes",
+        "indices": {"csi300": {"chg_pct": 0.0}, "chinext": {"chg_pct": 0.0}, "star50": {"chg_pct": 0.0}},
+        "account": {"equity": 100000.0, "equity_floor": 85000.0, "floor_breached": False, "position_ratio": 0.8, "cash": 20000.0},
+        "holdings": [{
+            "code": "600082", "name": "测试间隔股", "board": "main", "board_label": "主板", "sector": "板块A",
+            "qty": 1000, "cost": 20.0, "last": 21.0, "preclose": 20.0, "day_chg_pct": 0.05, "mv": 21000.0,
+            "regime": "trend", "effective_tier": "swing", "thesis_status": "intact", "fund_score": 60,
+            "rsi14": 55.0, "atr20": 0.8, "ma10": 20.5, "ma20": 20.2, "high20": 20.8, "low20": 19.0, "low20_prior": 19.0,
+            "hard_stop": 19.0, "hard_stop_source": "20日低", "stop_2atr": 19.4,
+        }],
+        "watchlist": [],
+        "next_day_plan": {
+            "actions": [{
+                "code": "600082", "side": "sell", "priority": 2, "exec_type": "sell_conditional",
+                "action": "条件减仓", "suggested_qty": 500, "trigger_zone": "反抽卖",
+            }]
+        },
+    }
+    quotes = {"600082": {"price": 21.0, "preclose": 20.0, "chg_pct": 0.05}}
+    news1 = [{"id": "n1", "code": "600082", "kind": "announcement", "sentiment": "bullish", "title": "测试重大合同公告1", "time_short": "10:00", "source": "公告"}]
+    news2 = [{"id": "n2", "code": "600082", "kind": "announcement", "sentiment": "bullish", "title": "测试重大合同公告2", "time_short": "10:20", "source": "公告"}]
+
+    # 10:00：三类全到期
+    r1 = monitor.evaluate_intraday_alerts(rep, quotes, news1, {}, mon_cfg, now_dt=datetime(2026, 12, 29, 10, 0, tzinfo=tz))
+    cats1 = {a["category"] for a in r1["alerts"]}
+    assert cats1 == {"action", "anomaly", "news"}
+    assert len(r1["news"]) == 1 and r1["pending_news_count"] == 0
+
+    # 10:20：仅 action 到期（20>=15）；news2 必须缓冲且不标记已读
+    r2 = monitor.evaluate_intraday_alerts(rep, quotes, news1 + news2, r1["next_state"], mon_cfg, now_dt=datetime(2026, 12, 29, 10, 20, tzinfo=tz))
+    cats2 = {a["category"] for a in r2["alerts"]}
+    assert cats2 == {"action"}
+    assert r2["news"] == [] and r2["new_news_count"] == 0 and r2["pending_news_count"] == 1
+    assert "n2" not in r2["next_state"]["seen_news_ids"]
+
+    # 11:05：anomaly 到期（65>=60），news 仍未到期（65<120）
+    r3 = monitor.evaluate_intraday_alerts(rep, quotes, news1 + news2, r2["next_state"], mon_cfg, now_dt=datetime(2026, 12, 29, 11, 5, tzinfo=tz))
+    cats3 = {a["category"] for a in r3["alerts"]}
+    assert "anomaly" in cats3 and "news" not in cats3
+    assert r3["news"] == [] and r3["pending_news_count"] == 1
+
+    # 12:05：news 到期（125>=120），缓冲的 news2 完整送达并标已读
+    r4 = monitor.evaluate_intraday_alerts(rep, quotes, news1 + news2, r3["next_state"], mon_cfg, now_dt=datetime(2026, 12, 29, 12, 5, tzinfo=tz))
+    cats4 = {a["category"] for a in r4["alerts"]}
+    assert "news" in cats4
+    assert [n["id"] for n in r4["news"]] == ["n2"] and r4["new_news_count"] == 1 and r4["pending_news_count"] == 0
+    assert "n2" in r4["next_state"]["seen_news_ids"]
+
+    # 3. 设 news=0 关闭新闻自动推送；WeCom 页脚显示“操作 15m · 异动 60m · 新闻 关”且 <= 3900B
+    r_zero = monitor.evaluate_intraday_alerts(rep, quotes, news2, {}, mc_zero, now_dt=datetime(2026, 12, 29, 10, 0, tzinfo=tz))
+    assert "news" not in {a["category"] for a in r_zero["alerts"]}
+    assert r_zero["news"] == [] and r_zero["new_news_count"] == 0
+    chunks = notify.format_monitor_wecom_markdown(r_zero, max_bytes=3900)
+    joined = "\n".join(chunks)
+    assert "操作 15m · 异动 60m · 新闻 关" in joined
+    for ch in chunks:
+        assert len(ch.encode("utf-8")) <= 3900
+
+
+
 
